@@ -1,11 +1,9 @@
 # memm
 
-- 書き途中のファイルを記録できるCLIツール
+- Claude Code が生成するファイルが散らばりがちなのでそれを解決したい
+- いわゆる Home Repo パターン的な
 - memm コマンド
-  - .memm ファイルがあったら更新。~/.memm/<name> へsyncするイメージ
-  - .memm ファイルがなかったら新規作成。mkdir ~/.memm/<name> して sync
-    - このsync対象はgit管理下では差分だけ。git管理外ではファイル全部
-    - コマンドを実行したらカレントディレクトリのファイル(もしくは差分)は全部消えるイメージ
-- .memm ファイルには <name> をかく
-- memm ls で過去作ってきた memory をさがして open できるイメージ
+  - `memm create` で ~/.memm/<name> にプロジェクトディレクトリを作成
+  - プロジェクトディレクトリを起点に各リポジトリのファイルをいじるイメージ
+  - memm ls で過去作ってきた memory をさがして open できる
 - memm restore で再適用。復元できる
