@@ -98,13 +98,18 @@ fn remove_project(name: &str) {
 
 fn enter_subshell(name: &str) {
     let dir = project::dir(name);
-
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+
+    // OSC 11: set terminal background color
+    eprint!("\x1b]11;#2b2b1a\x07");
 
     let status = Command::new(&shell)
         .current_dir(&dir)
         .env("MEMM_PROJECT", name)
         .status();
+
+    // OSC 111: reset terminal background color to default
+    eprint!("\x1b]111\x07");
 
     match status {
         Ok(s) => std::process::exit(s.code().unwrap_or(0)),
