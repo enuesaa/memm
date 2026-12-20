@@ -1,39 +1,293 @@
+use serde::Deserialize;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-fn base_dir() -> PathBuf {
-    let home = dirs::home_dir().expect("Cannot determine home directory");
-    home.join(".memm")
+/// memm が管理する frontmatter のキー。`memm resume` のたびにこの内容で上書きする。
+const MANAGED_KEYS: [&str; 2] = ["files", "forAgents"];
+const MANAGED: &str = "files:
+  README.md: 人間用
+  RESULTS.md: agent用。結論と成果物
+  NOTES.md: agent用。経緯と調査
+forAgents: lookupDirs を見に行き、作業の区切りで summary を10文字程度で更新する。
+";
+
+fn readme_template(name: &str, first: Option<&str>) -> String {
+    let mut s = format!("---\nsummary:\nlookupDirs: []\n{MANAGED}---\n\n# {name}\n");
+    if let Some(f) = first.map(str::trim).filter(|f| !f.is_empty()) {
+        s.push_str(&format!("\n{f}\n"));
+    }
+    s
+}
+
+pub fn base_dir() -> PathBuf {
+    dirs::home_dir()
+        .expect("Cannot determine home directory")
+        .join(".memm")
 }
 
 pub fn dir(name: &str) -> PathBuf {
     base_dir().join(name)
 }
 
-pub fn ensure(name: &str) -> PathBuf {
-    let d = dir(name);
-    fs::create_dir_all(&d).expect("Failed to create project directory");
-    d
+pub fn exists(name: &str) -> bool {
+    dir(name).is_dir()
 }
 
+pub fn validate_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if ok {
+        Ok(())
+    } else {
+        Err("Name must be lowercase alphanumeric with hyphens (not leading)".to_string())
+    }
+}
+
+pub fn create(name: &str, first: Option<&str>) -> Result<PathBuf, String> {
+    validate_name(name)?;
+    let d = dir(name);
+    if d.exists() {
+        return Err(format!("Project '{name}' already exists"));
+    }
+    fs::create_dir_all(&d).map_err(|e| format!("Failed to create {}: {e}", d.display()))?;
+    let write = |file: &str, body: String| {
+        fs::write(d.join(file), body).map_err(|e| format!("Failed to write {file}: {e}"))
+    };
+    write("README.md", readme_template(name, first))?;
+    write("RESULTS.md", "# RESULTS\n".to_string())?;
+    write("NOTES.md", "# NOTES\n".to_string())?;
+    Ok(d)
+}
+
+/// 最終利用時刻。プロジェクト直下のファイルの最新の更新時刻。
+pub fn last_used(name: &str) -> Option<SystemTime> {
+    let d = dir(name);
+    let mut latest = fs::metadata(&d).and_then(|m| m.modified()).ok();
+    if let Ok(rd) = fs::read_dir(&d) {
+        for e in rd.flatten() {
+            if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                if latest.map_or(true, |l| t > l) {
+                    latest = Some(t);
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// 最終利用が新しい順。
 pub fn list() -> Vec<String> {
     let base = base_dir();
-    if !base.exists() {
+    let Ok(rd) = fs::read_dir(&base) else {
         return vec![];
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort_by(|a, b| last_used(b).cmp(&last_used(a)).then(a.cmp(b)));
+    names
+}
+
+#[derive(Deserialize, Default, Debug)]
+pub struct Meta {
+    pub summary: Option<String>,
+    #[serde(rename = "lookupDirs")]
+    pub dirs: Option<Vec<DirEntry>>,
+    #[allow(dead_code)] // ファイルごとの用途(人間用 / agent用)。memm は読み取らない
+    pub files: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(rename = "forAgents")]
+    #[allow(dead_code)] // エージェントが読むための欄。memm は読み取らない
+    pub for_agents: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct DirEntry {
+    pub path: String,
+    #[allow(dead_code)] // スキーマ上は存在する。表示は今後
+    pub note: Option<String>,
+}
+
+fn frontmatter(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("---\n")?;
+    let end = rest.find("\n---")?;
+    Some(&rest[..end])
+}
+
+pub fn meta(name: &str) -> Meta {
+    let Ok(text) = fs::read_to_string(dir(name).join("README.md")) else {
+        return Meta::default();
+    };
+    let Some(fm) = frontmatter(&text) else {
+        return Meta::default();
+    };
+    match serde_yaml::from_str(fm) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("warning: {name}/README.md の frontmatter を読めません: {e}");
+            Meta::default()
+        }
+    }
+}
+
+fn is_managed_key_line(line: &str) -> bool {
+    MANAGED_KEYS
+        .iter()
+        .any(|k| line.strip_prefix(k).is_some_and(|r| r.starts_with(':')))
+}
+
+/// frontmatter の管理キー(files, forAgents)を MANAGED で置き換えた文字列を返す。
+/// それ以外の行(summary, lookupDirs, コメント, 本文)はそのまま残す。
+/// frontmatter が壊れている(閉じていない)場合は None。
+fn apply_managed(text: &str) -> Option<String> {
+    if !text.starts_with("---\n") {
+        return Some(format!("---\n{MANAGED}---\n\n{text}"));
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let close = lines
+        .iter()
+        .skip(1)
+        .position(|l| l.trim_end() == "---")?
+        + 1;
+    let mut out = String::from("---\n");
+    let mut i = 1;
+    while i < close {
+        let line = lines[i];
+        if is_managed_key_line(line) {
+            // キー行と、それに続くインデント行(ブロックスカラー、子要素)を読み飛ばす
+            i += 1;
+            while i < close
+                && (lines[i].starts_with([' ', '\t']) || lines[i].trim().is_empty())
+            {
+                i += 1;
+            }
+            continue;
+        }
+        out.push_str(line);
+        if !line.ends_with('\n') {
+            out.push('\n');
+        }
+        i += 1;
+    }
+    out.push_str(MANAGED);
+    for l in &lines[close..] {
+        out.push_str(l);
+    }
+    Some(out)
+}
+
+/// README の frontmatter の管理キーを最新にする。変更があったときだけ書き込む。
+pub fn refresh_frontmatter(name: &str) -> Result<bool, String> {
+    let path = dir(name).join("README.md");
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(updated) = apply_managed(&text) else {
+        return Err(format!(
+            "{}: frontmatter が閉じられていないため更新しません",
+            path.display()
+        ));
+    };
+    if updated == text {
+        return Ok(false);
+    }
+    fs::write(&path, updated).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// `~/.memm/<name>/` 配下のパスから <name> を求める。
+pub fn from_path(path: &Path) -> Option<String> {
+    // シンボリックリンク(macOS の /var → /private/var など)を解決して照合する
+    let base = fs::canonicalize(base_dir()).ok()?;
+    let path = fs::canonicalize(path).ok()?;
+    let rel = path.strip_prefix(&base).ok()?;
+    let name = rel.components().next()?.as_os_str().to_str()?;
+    if name.starts_with('.') || !exists(name) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_validation() {
+        assert!(validate_name("my-project1").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name("-x").is_err());
+        assert!(validate_name("Abc").is_err());
+        assert!(validate_name(":x").is_err());
+        assert!(validate_name("a b").is_err());
     }
 
-    let mut names: Vec<String> = fs::read_dir(&base)
-        .expect("Failed to read .memm directory")
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            if entry.file_type().ok()?.is_dir() {
-                entry.file_name().into_string().ok()
-            } else {
-                None
-            }
-        })
-        .collect();
+    #[test]
+    fn frontmatter_parse() {
+        let text = "---\nsummary: テスト\nlookupDirs:\n  - path: ~/a\n    note: n\nunknown: 1\n---\n\n# x\n";
+        let fm = frontmatter(text).unwrap();
+        let m: Meta = serde_yaml::from_str(fm).unwrap();
+        assert_eq!(m.summary.as_deref(), Some("テスト"));
+        assert_eq!(m.dirs.unwrap()[0].path, "~/a");
+    }
 
-    names.sort();
-    names
+    #[test]
+    fn template_frontmatter_is_valid() {
+        let text = readme_template("x", None);
+        let m: Meta = serde_yaml::from_str(frontmatter(&text).unwrap()).unwrap();
+        assert!(m.summary.is_none());
+        assert!(m.dirs.unwrap().is_empty());
+        assert!(m.for_agents.unwrap().contains("lookupDirs"));
+        assert_eq!(m.files.unwrap()["RESULTS.md"], "agent用。結論と成果物");
+    }
+
+    #[test]
+    fn refresh_overwrites_managed_keys_only() {
+        let old = "---\nsummary: 設計\nlookupDirs:\n  - path: ~/a # c\nfiles:\n  OLD.md: x\nforAgents: |\n  古い指示\n  続き\n---\n\n# t\n\n本文\n";
+        let new = apply_managed(old).unwrap();
+        assert!(new.contains("summary: 設計\n"));
+        assert!(new.contains("  - path: ~/a # c\n"));
+        assert!(new.contains("README.md: 人間用"));
+        assert!(!new.contains("OLD.md"));
+        assert!(!new.contains("古い指示"));
+        assert!(new.ends_with("---\n\n# t\n\n本文\n"));
+        // 冪等
+        assert_eq!(apply_managed(&new).unwrap(), new);
+    }
+
+    #[test]
+    fn refresh_template_is_stable() {
+        let t = readme_template("x", Some("認証基盤の移行を設計する"));
+        assert_eq!(apply_managed(&t).unwrap(), t);
+    }
+
+    #[test]
+    fn first_instruction_goes_to_body() {
+        let t = readme_template("x", Some("  認証基盤の移行を設計する \n"));
+        assert!(t.ends_with("# x\n\n認証基盤の移行を設計する\n"));
+        // 空や空白だけなら本文に何も足さない
+        assert!(readme_template("x", Some("  ")).ends_with("# x\n"));
+        assert!(readme_template("x", None).ends_with("# x\n"));
+        // frontmatter には入らない
+        let m: Meta = serde_yaml::from_str(frontmatter(&t).unwrap()).unwrap();
+        assert!(m.summary.is_none());
+    }
+
+    #[test]
+    fn refresh_adds_frontmatter_when_missing() {
+        let new = apply_managed("# hello\n").unwrap();
+        assert!(new.starts_with("---\nfiles:\n"));
+        assert!(new.ends_with("---\n\n# hello\n"));
+        let m: Meta = serde_yaml::from_str(frontmatter(&new).unwrap()).unwrap();
+        assert!(m.for_agents.is_some());
+    }
+
+    #[test]
+    fn refresh_skips_unclosed_frontmatter() {
+        assert!(apply_managed("---\nsummary: x\n# no close\n").is_none());
+    }
 }

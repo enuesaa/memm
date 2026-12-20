@@ -1,11 +1,14 @@
+mod config;
+mod db;
+mod launch;
 mod project;
+mod ui;
 
 use clap::{Parser, Subcommand};
-use std::env;
-use std::process::Command;
+use std::process::exit;
 
 #[derive(Parser)]
-#[command(about = "Project workspace manager")]
+#[command(about = "Project workspace manager for coding agents")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -13,109 +16,254 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create a new project and enter it
-    New { name: String },
+    /// Create a new project and start the agent
+    #[command(visible_alias = "n")]
+    New {
+        name: Option<String>,
+        /// First instruction for the agent. Also written to README.md
+        prompt: Option<String>,
+    },
+    /// Resume a project
+    #[command(visible_alias = "r")]
+    Resume { name: Option<String> },
     /// List all projects
     Ls,
     /// Remove a project
+    Rm { name: String },
+    /// Manage actions
+    Action {
+        #[command(subcommand)]
+        command: ActionCmd,
+    },
+    /// `:<action>` runs an action. `:` lists actions
+    #[command(external_subcommand)]
+    External(Vec<String>),
+}
+
+#[derive(Subcommand)]
+enum ActionCmd {
+    /// Add an action (prompt is written in $EDITOR)
+    Add {
+        name: String,
+        #[arg(short, long, default_value = "")]
+        description: String,
+    },
+    /// Edit an action
+    Edit { name: String },
+    /// List actions
+    Ls,
+    /// Remove an action
     Rm { name: String },
 }
 
 fn main() {
     let cli = Cli::parse();
-
-    match cli.command {
-        None => select_project(),
-        Some(Cmd::New { name }) => create_and_enter(&name),
-        Some(Cmd::Ls) => list_projects(),
-        Some(Cmd::Rm { name }) => remove_project(&name),
+    let result = match cli.command {
+        None => cmd_default(),
+        Some(Cmd::New { name, prompt }) => cmd_new(name, prompt),
+        Some(Cmd::Resume { name }) => cmd_resume(name),
+        Some(Cmd::Ls) => cmd_ls(),
+        Some(Cmd::Rm { name }) => cmd_rm(&name),
+        Some(Cmd::Action { command }) => cmd_action(command),
+        Some(Cmd::External(args)) => cmd_external(&args),
+    };
+    match result {
+        Ok(code) => exit(code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit(1);
+        }
     }
 }
 
-fn select_project() {
-    let projects = project::list();
+type Res = Result<i32, String>;
 
-    if projects.is_empty() {
-        eprintln!("No projects yet. Create one with: memm new <name>");
-        std::process::exit(1);
-    }
-
-    let selection = dialoguer::Select::new()
-        .with_prompt("Select project")
-        .items(&projects)
-        .default(0)
-        .interact();
-
-    match selection {
-        Ok(i) => enter_subshell(&projects[i]),
-        Err(_) => {}
+fn cmd_default() -> Res {
+    match ui::select(true) {
+        Some(ui::Choice::Project(name)) => resume_project(&name),
+        Some(ui::Choice::Create) => cmd_new(None, None),
+        None => Ok(0),
     }
 }
 
-fn create_and_enter(name: &str) {
-    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-        eprintln!("Name must be lowercase alphanumeric with hyphens only");
-        std::process::exit(1);
+fn cmd_new(name: Option<String>, prompt: Option<String>) -> Res {
+    let name = match name {
+        Some(n) => n,
+        None => match ui::ask_name() {
+            Some(n) => n,
+            None => return Ok(0),
+        },
+    };
+    project::validate_name(&name)?;
+    if project::exists(&name) {
+        return Err(format!("Project '{name}' already exists"));
     }
-
-    let dir = project::ensure(name);
+    let first = match prompt {
+        Some(p) => p,
+        None => match ui::ask_first_prompt() {
+            Some(p) => p,
+            None => return Ok(0),
+        },
+    };
+    let first = first.trim();
+    let first = (!first.is_empty()).then_some(first);
+    let dir = project::create(&name, first)?;
     eprintln!("Project: {}", dir.display());
-    enter_subshell(name);
+    let cfg = config::load()?;
+    launch::open_editor(&cfg, &dir, &name);
+    launch::start(&cfg, &dir, &name, first)
 }
 
-fn list_projects() {
-    let projects = project::list();
+fn cmd_resume(name: Option<String>) -> Res {
+    let name = match name {
+        Some(n) => n,
+        None => match ui::select(false) {
+            Some(ui::Choice::Project(n)) => n,
+            _ => return Ok(0),
+        },
+    };
+    resume_project(&name)
+}
 
+fn resume_project(name: &str) -> Res {
+    project::validate_name(name)?;
+    if !project::exists(name) {
+        return Err(format!("Project '{name}' does not exist"));
+    }
+    let dir = project::dir(name);
+    let cfg = config::load()?;
+    if let Err(e) = project::refresh_frontmatter(name) {
+        eprintln!("warning: {e}");
+    }
+    if let Some(dirs) = project::meta(name).dirs {
+        for d in dirs {
+            eprintln!("  dir: {}", d.path);
+        }
+    }
+    launch::open_editor(&cfg, &dir, name);
+    launch::resume(&cfg, &dir, name)
+}
+
+fn cmd_ls() -> Res {
+    let projects = project::list();
     if projects.is_empty() {
         println!("No projects.");
-        return;
     }
-
     for name in &projects {
         println!("{name}");
     }
+    Ok(0)
 }
 
-fn remove_project(name: &str) {
+fn cmd_rm(name: &str) -> Res {
+    project::validate_name(name)?;
     let dir = project::dir(name);
-
     if !dir.exists() {
-        eprintln!("Project '{name}' does not exist");
-        std::process::exit(1);
+        return Err(format!("Project '{name}' does not exist"));
     }
-
     let confirm = dialoguer::Confirm::new()
         .with_prompt(format!("Remove '{name}' ({})?", dir.display()))
         .default(false)
-        .interact()
-        .unwrap_or(false);
-
+        .interact();
+    let _ = console::Term::stderr().show_cursor();
+    let confirm = confirm.unwrap_or(false);
     if confirm {
-        std::fs::remove_dir_all(&dir).expect("Failed to remove project directory");
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("Failed to remove: {e}"))?;
         println!("Removed '{name}'");
     }
+    Ok(0)
 }
 
-fn enter_subshell(name: &str) {
-    let dir = project::dir(name);
-    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+fn print_actions(db: &db::Db) -> Res {
+    let actions = db.list_actions()?;
+    if actions.is_empty() {
+        println!("No actions. Add one with: memm action add <name>");
+    }
+    for a in actions {
+        println!("{:<16} {}", a.name, a.description);
+    }
+    Ok(0)
+}
 
-    // OSC 11: set terminal background color
-    eprint!("\x1b]11;#2b2b1a\x07");
+fn cmd_external(args: &[String]) -> Res {
+    let first = args.first().map(String::as_str).unwrap_or("");
+    let Some(name) = first.strip_prefix(':') else {
+        return Err(format!("unknown command '{first}'"));
+    };
+    let db = db::Db::open()?;
+    if name.is_empty() {
+        return print_actions(&db);
+    }
+    let action = db
+        .get_action(name)?
+        .ok_or_else(|| format!("Action '{name}' not found. See: memm :"))?;
 
-    let status = Command::new(&shell)
-        .current_dir(&dir)
-        .env("MEMM_PROJECT", name)
-        .status();
+    // ~/.memm/<name>/ 配下ならそのプロジェクト。それ以外は選ばせる。
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let project = match project::from_path(&cwd) {
+        Some(p) => p,
+        None => match ui::select(false) {
+            Some(ui::Choice::Project(p)) => p,
+            _ => return Ok(0),
+        },
+    };
+    let cfg = config::load()?;
+    launch::start(&cfg, &project::dir(&project), &project, Some(&action.prompt))
+}
 
-    // OSC 111: reset terminal background color to default
-    eprint!("\x1b]111\x07");
+fn edit_in_editor(name: &str, initial: &str) -> Result<String, String> {
+    let path = std::env::temp_dir().join(format!("memm-action-{name}.md"));
+    std::fs::write(&path, initial).map_err(|e| e.to_string())?;
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+    let mut parts = editor.split_whitespace();
+    let prog = parts.next().ok_or("EDITOR is empty")?;
+    let status = std::process::Command::new(prog)
+        .args(parts)
+        .arg(&path)
+        .status()
+        .map_err(|e| format!("Failed to run '{prog}': {e}"))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&path);
+    if !status.success() {
+        return Err("Editor exited with an error".to_string());
+    }
+    text
+}
 
-    match status {
-        Ok(s) => std::process::exit(s.code().unwrap_or(0)),
-        Err(e) => {
-            eprintln!("Failed to launch shell: {e}");
-            std::process::exit(1);
+fn cmd_action(cmd: ActionCmd) -> Res {
+    let db = db::Db::open()?;
+    match cmd {
+        ActionCmd::Add { name, description } => {
+            db::validate_action_name(&name)?;
+            if db.get_action(&name)?.is_some() {
+                return Err(format!("Action '{name}' already exists. Use: memm action edit {name}"));
+            }
+            let prompt = edit_in_editor(&name, "")?;
+            if prompt.trim().is_empty() {
+                return Err("Empty prompt. Not saved".to_string());
+            }
+            db.upsert_action(&name, &description, prompt.trim_end())?;
+            println!("Added '{name}'");
+        }
+        ActionCmd::Edit { name } => {
+            let a = db
+                .get_action(&name)?
+                .ok_or_else(|| format!("Action '{name}' not found"))?;
+            let prompt = edit_in_editor(&name, &a.prompt)?;
+            if prompt.trim().is_empty() {
+                return Err("Empty prompt. Not saved".to_string());
+            }
+            db.upsert_action(&name, &a.description, prompt.trim_end())?;
+            println!("Updated '{name}'");
+        }
+        ActionCmd::Ls => return print_actions(&db),
+        ActionCmd::Rm { name } => {
+            if db.remove_action(&name)? {
+                println!("Removed '{name}'");
+            } else {
+                return Err(format!("Action '{name}' not found"));
+            }
         }
     }
+    Ok(0)
 }
