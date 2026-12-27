@@ -1,8 +1,7 @@
 use crate::db::Db;
-use crate::{Res, ui};
+use crate::{Res, term, ui};
 use clap::Subcommand;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 /// ビューアーの既定のポート。開発サーバーがよく使う番号(3000, 8080 など)と、
 /// OS が自動で割り当てる範囲(Linux は 32768 から、macOS は 49152 から)を避けている。
@@ -19,14 +18,6 @@ const BUILTIN_AGENTS: [(&str, &str, &str); 3] = [
     ("kiro", "kiro-cli chat", "kiro-cli chat --resume"),
     ("codex", "codex", "codex resume --last"),
 ];
-
-/// `~/.config/memm`。macOS でも XDG 形式に揃える。
-pub fn config_dir() -> PathBuf {
-    dirs::home_dir()
-        .expect("Cannot determine home directory")
-        .join(".config")
-        .join("memm")
-}
 
 fn valid_agent_name(n: &str) -> bool {
     !n.is_empty()
@@ -53,7 +44,7 @@ pub fn validate_key(key: &str) -> Result<(), String> {
     }
 }
 
-fn validate_value(key: &str, value: &str) -> Result<(), String> {
+pub fn validate_value(key: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err("Value is empty. Use `memm config unset` to reset".to_string());
     }
@@ -90,13 +81,6 @@ impl Config {
     }
 
     pub fn load() -> Result<Config, String> {
-        let legacy = config_dir().join("config.toml");
-        if legacy.exists() {
-            ui::warn(&format!(
-                "{} is no longer used. Use `memm config set` instead",
-                legacy.display()
-            ));
-        }
         Ok(Config::from_overrides(&Db::open()?.list_config()?))
     }
 
@@ -133,6 +117,15 @@ impl Config {
         self.value("agent")
     }
 
+    /// 新規起動のコマンドがあるエージェントの名前。
+    fn agent_names(&self) -> Vec<String> {
+        let names = self
+            .map
+            .keys()
+            .filter_map(|k| k.strip_prefix("agents.")?.strip_suffix(".new"));
+        names.map(String::from).collect()
+    }
+
     /// 起動コマンド。`field` は "new" か "resume"。使う方だけを要求する。
     pub fn agent_cmd(&self, field: &str) -> Result<String, String> {
         let name = self.agent_name();
@@ -156,37 +149,74 @@ pub enum ConfigCmd {
     Unset { key: String },
 }
 
-pub fn manage(cmd: ConfigCmd) -> Res {
+fn set(key: &str, value: &str) -> Result<(), String> {
+    validate_value(key, value)?;
+    Db::open()?.set_config(key, value)?;
+    if key == "agent" {
+        let cfg = Config::load()?;
+        for field in ["new", "resume"] {
+            if let Err(e) = cfg.agent_cmd(field) {
+                ui::warn(&e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 設定画面。一覧から選んで直すことを、Esc まで繰り返す。
+fn edit() -> Res {
+    term::require_terminal()?;
+    let mut cursor = 0;
+    loop {
+        let cfg = Config::load()?;
+        let Some(i) = ui::select_setting(&cfg, cursor) else {
+            return Ok(0);
+        };
+        cursor = i;
+        let Some((key, current, _)) = cfg.entries().nth(i) else {
+            return Ok(0);
+        };
+        let answer = match key {
+            "agent" => ui::select_agent(&cfg.agent_names(), current),
+            _ => ui::ask_setting(key, current),
+        };
+        match answer.as_deref() {
+            None => {}
+            Some(v) if v == current => {}
+            Some("") => {
+                Db::open()?.unset_config(key)?;
+            }
+            Some(v) => set(key, v)?,
+        }
+    }
+}
+
+/// サブコマンドがなければ設定画面を開く。
+pub fn manage(cmd: Option<ConfigCmd>) -> Res {
+    let Some(cmd) = cmd else {
+        return edit();
+    };
     match cmd {
         ConfigCmd::Ls => {
             let cfg = Config::load()?;
             for (k, v, is_default) in cfg.entries() {
                 let tag = if is_default { "  (default)" } else { "" };
-                println!("{k} = {v}{tag}");
+                println!("{k} = {}{tag}", term::plain(v));
             }
         }
         ConfigCmd::Get { key } => {
             validate_key(&key)?;
             let cfg = Config::load()?;
             match cfg.get(&key) {
-                Some((v, _)) => println!("{v}"),
+                Some((v, _)) => println!("{}", term::plain(v)),
                 None => return Err(format!("'{key}' is not set")),
             }
         }
         ConfigCmd::Set { key, value } => {
             validate_key(&key)?;
             let value = value.trim();
-            validate_value(&key, value)?;
-            Db::open()?.set_config(&key, value)?;
-            if key == "agent" {
-                let cfg = Config::load()?;
-                for field in ["new", "resume"] {
-                    if let Err(e) = cfg.agent_cmd(field) {
-                        ui::warn(&e);
-                    }
-                }
-            }
-            println!("{key} = {value}");
+            set(&key, value)?;
+            println!("{key} = {}", term::plain(value));
         }
         ConfigCmd::Unset { key } => {
             validate_key(&key)?;
@@ -253,6 +283,12 @@ mod tests {
                 .unwrap_err()
                 .contains("agents.foo.resume")
         );
+    }
+
+    #[test]
+    fn agent_names_include_custom_ones() {
+        let c = Config::from_overrides(&ov(&[("agents.foo.new", "foo")]));
+        assert_eq!(c.agent_names(), ["claude", "codex", "foo", "kiro"]);
     }
 
     #[test]

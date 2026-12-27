@@ -1,4 +1,4 @@
-use crate::action;
+use crate::{action, project};
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
 pub struct Action {
@@ -25,10 +25,12 @@ fn to_action(r: &Row) -> rusqlite::Result<Action> {
 
 impl Db {
     pub fn open() -> Result<Db, String> {
-        let dir = crate::config::config_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join("memm.db");
+        let path = project::ensure_base_dir()?.join("memm.db");
         let conn = Connection::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Db::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Db, String> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS actions (
                 name        TEXT PRIMARY KEY,
@@ -38,6 +40,10 @@ impl Db {
             CREATE TABLE IF NOT EXISTS config (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS last_talks (
+                project TEXT PRIMARY KEY,
+                action  TEXT NOT NULL
             );",
         )
         .map_err(msg)?;
@@ -66,7 +72,7 @@ impl Db {
         Ok(saved.or_else(|| action::builtin(name)))
     }
 
-    /// 組み込みの action を含む。名前順。
+    /// 組み込みの action を含む。
     pub fn list_actions(&self) -> Result<Vec<Action>, String> {
         let mut actions = self.query("SELECT name, description, prompt FROM actions", to_action)?;
         for (name, _, _) in action::BUILTIN {
@@ -74,7 +80,9 @@ impl Db {
                 actions.extend(action::builtin(name));
             }
         }
-        actions.sort_by(|a, b| a.name.cmp(&b.name));
+        // 最初からあるものを使う順に、続けて自分で足したものを名前順に
+        let rank = |a: &Action| action::BUILTIN.iter().position(|(n, _, _)| *n == a.name);
+        actions.sort_by_key(|a| (rank(a).unwrap_or(usize::MAX), a.name.clone()));
         Ok(actions)
     }
 
@@ -83,6 +91,33 @@ impl Db {
             "INSERT INTO actions (name, description, prompt) VALUES (?1, ?2, ?3)
              ON CONFLICT(name) DO UPDATE SET description = ?2, prompt = ?3",
             params![name, description, prompt],
+        )?;
+        Ok(())
+    }
+
+    /// プロジェクトの最後の会話の action。
+    pub fn last_talk(&self, project: &str) -> Result<Option<String>, String> {
+        let sql = "SELECT action FROM last_talks WHERE project = ?1";
+        self.conn
+            .query_row(sql, params![project], |r| r.get(0))
+            .optional()
+            .map_err(msg)
+    }
+
+    pub fn set_last_talk(&self, project: &str, action: &str) -> Result<(), String> {
+        self.execute(
+            "INSERT INTO last_talks (project, action) VALUES (?1, ?2)
+             ON CONFLICT(project) DO UPDATE SET action = ?2",
+            params![project, action],
+        )?;
+        Ok(())
+    }
+
+    /// 削除したプロジェクトの記録を消す。同じ名前で作り直したときに残さない。
+    pub fn forget_project(&self, project: &str) -> Result<(), String> {
+        self.execute(
+            "DELETE FROM last_talks WHERE project = ?1",
+            params![project],
         )?;
         Ok(())
     }
@@ -121,5 +156,42 @@ pub fn validate_action_name(name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err("Action name must be alphanumeric with - or _ (no ':')".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Db {
+        Db::init(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn built_in_actions_can_be_overridden_and_reset() {
+        let db = db();
+        db.upsert_action("aaa", "", "x").unwrap();
+        db.upsert_action("apply", "自分用", "y").unwrap();
+        let names = |db: &Db| -> Vec<String> {
+            let actions = db.list_actions().unwrap();
+            actions.into_iter().map(|a| a.name).collect()
+        };
+        assert_eq!(names(&db), ["plan", "apply", "aaa"]);
+        assert_eq!(db.get_action("apply").unwrap().unwrap().prompt, "y");
+        assert!(db.remove_action("apply").unwrap());
+        assert_ne!(db.get_action("apply").unwrap().unwrap().prompt, "y");
+        assert!(!db.remove_action("apply").unwrap());
+        assert!(db.get_action("none").unwrap().is_none());
+    }
+
+    #[test]
+    fn last_talk_is_kept_per_project() {
+        let db = db();
+        db.set_last_talk("a", "plan").unwrap();
+        db.set_last_talk("a", "apply").unwrap();
+        assert_eq!(db.last_talk("a").unwrap().as_deref(), Some("apply"));
+        assert_eq!(db.last_talk("b").unwrap(), None);
+        db.forget_project("a").unwrap();
+        assert_eq!(db.last_talk("a").unwrap(), None);
     }
 }

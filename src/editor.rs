@@ -32,14 +32,25 @@ pub struct Editor {
     offset: Cell<usize>,
 }
 
+/// 改行だけを残して、制御文字を除く。
+fn clean(text: &str) -> String {
+    let text = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "  ");
+    let shown = |c: &char| *c == '\n' || !c.is_control();
+    text.chars().filter(shown).collect()
+}
+
 impl Editor {
     pub fn new(label: &'static str, placeholder: &'static str, initial: &str) -> Editor {
         let (_, rows) = term::size();
+        let initial = clean(initial);
         Editor {
             label,
             placeholder,
-            initial: initial.to_string(),
-            buf: TextBuf::new(initial),
+            buf: TextBuf::new(&initial),
+            initial,
             rows: MAX_ROWS.min(rows.saturating_sub(4)).max(1),
             status: Status::Editing,
             goal: None,
@@ -211,15 +222,7 @@ impl Prompt for Editor {
     }
 
     fn on_paste(&mut self, text: &str) {
-        let text = text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "  ");
-        let text: String = text
-            .chars()
-            .filter(|c| *c == '\n' || !c.is_control())
-            .collect();
-        self.buf.insert(&text);
+        self.buf.insert(&clean(text));
         self.status = Status::Editing;
         self.goal = None;
     }
@@ -341,6 +344,8 @@ mod tests {
         let mut e = editor("");
         e.on_paste("a\r\nb\rc\td\x1b");
         assert_eq!(e.buf.text(), "a\nb\nc  d");
+        e.on_paste("\ne\n");
+        assert_eq!(e.buf.text(), "a\nb\nc  d\ne\n");
     }
 
     #[test]

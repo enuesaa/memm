@@ -1,6 +1,9 @@
-use crate::frontmatter::{self, Meta};
+use crate::frontmatter;
+use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use std::cmp::Reverse;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -24,7 +27,7 @@ pub fn to_tilde(p: &Path) -> String {
     }
 }
 
-/// lookupDirs の候補。各 root の直下のディレクトリ(隠しディレクトリを除く)を `~/...` の形で返す。
+/// lookup の候補。各 root の直下のディレクトリ(隠しディレクトリを除く)を `~/...` の形で返す。
 pub fn lookup_candidates(roots: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for root in roots {
@@ -46,18 +49,29 @@ pub fn lookup_candidates(roots: &[String]) -> Vec<String> {
     out
 }
 
+/// `~/.memm`。プロジェクトと DB の置き場。
 fn base_dir() -> PathBuf {
     dirs::home_dir()
         .expect("Cannot determine home directory")
         .join(".memm")
 }
 
+/// `~/.memm` を用意する。ほかの利用者からは読めないようにする。
+pub fn ensure_base_dir() -> Result<PathBuf, String> {
+    let dir = base_dir();
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    fs::create_dir_all(&dir).map_err(failed)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(failed)?;
+    Ok(dir)
+}
+
 pub fn dir(name: &str) -> PathBuf {
     base_dir().join(name)
 }
 
+/// リンクはプロジェクトとして扱わない。
 pub fn exists(name: &str) -> bool {
-    dir(name).is_dir()
+    fs::symlink_metadata(dir(name)).is_ok_and(|m| m.is_dir())
 }
 
 pub fn validate_name(name: &str) -> Result<(), String> {
@@ -84,8 +98,8 @@ pub fn create(name: &str, dirs: &[String]) -> Result<PathBuf, String> {
         fs::write(d.join(file), body).map_err(|e| format!("Failed to write {file}: {e}"))
     };
     write("README.md", frontmatter::readme(name, dirs))?;
-    write("RESULTS.md", "# RESULTS\n".to_string())?;
-    write("NOTES.md", "# NOTES\n".to_string())?;
+    write("NOTE.md", "# NOTE\n\n## 未決事項\n".to_string())?;
+    write("PLAN.md", "# PLAN\n".to_string())?;
     Ok(d)
 }
 
@@ -122,9 +136,40 @@ fn readme_path(name: &str) -> PathBuf {
     dir(name).join("README.md")
 }
 
+/// 通常のファイルだけを開く。エージェントが README をリンクに替えても、外のファイルは読まない。
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)?;
+    match file.metadata()?.is_file() {
+        true => Ok(file),
+        false => Err(std::io::Error::other("not a regular file")),
+    }
+}
+
+/// 隣に書いてから置き換える。書く直前にリンクに替えられても、外のファイルは書き換えない。
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    let mode = open_regular(path)?.metadata()?.permissions();
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.set_permissions(mode))
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
 fn read_readme(name: &str) -> Result<String, String> {
     let path = readme_path(name);
-    fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+    let mut text = String::new();
+    open_regular(&path)
+        .and_then(|mut f| f.read_to_string(&mut text))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(text)
 }
 
 /// 内容が変わったときだけ書く。最終利用をファイルの更新時刻から求めているため。
@@ -133,12 +178,23 @@ fn update_readme(name: &str, current: &str, updated: &str) -> Result<(), String>
         return Ok(());
     }
     let path = readme_path(name);
-    fs::write(&path, updated).map_err(|e| format!("{}: {e}", path.display()))
+    replace_file(&path, updated).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// README の本文のうち、見出しを除いた最初の行。指示がなければ None。
 pub fn body_line(name: &str) -> Option<String> {
     frontmatter::first_body_line(&read_readme(name).ok()?)
+}
+
+/// README の frontmatter。`---` の行は含まない。
+pub fn frontmatter(name: &str) -> Result<String, String> {
+    let text = read_readme(name)?;
+    Ok(frontmatter::split(&text).0.unwrap_or_default().to_string())
+}
+
+/// 聞き取りが済んでいれば、README の内容を返す。
+pub fn heard(name: &str) -> Option<String> {
+    read_readme(name).ok().filter(|t| frontmatter::is_heard(t))
 }
 
 /// README の末尾に段落として足す。
@@ -147,34 +203,39 @@ pub fn append_body(name: &str, text: &str) -> Result<(), String> {
     update_readme(name, &current, &frontmatter::append_body(&current, text))
 }
 
-pub fn meta(name: &str) -> Meta {
-    let Ok(text) = read_readme(name) else {
-        return Meta::default();
-    };
-    frontmatter::parse(&text).unwrap_or_else(|e| {
-        crate::ui::warn(&format!(
-            "cannot parse frontmatter of {name}/README.md: {e}"
-        ));
-        Meta::default()
-    })
+/// 見に行くディレクトリ。
+pub fn lookup(name: &str) -> Result<Vec<String>, String> {
+    let meta = frontmatter::parse(&read_readme(name)?)
+        .map_err(|e| format!("cannot parse frontmatter of {name}/README.md: {e}"))?;
+    let dirs = meta.dirs.unwrap_or_default();
+    Ok(dirs.into_iter().map(|d| d.path).collect())
+}
+
+/// lookup を置き換える。
+pub fn set_lookup(name: &str, dirs: &[String]) -> Result<(), String> {
+    let current = read_readme(name)?;
+    update_readme(name, &current, &frontmatter::set_lookup(&current, dirs)?)
 }
 
 /// frontmatter の管理キーを最新にする。
 pub fn refresh_frontmatter(name: &str) -> Result<(), String> {
     let current = read_readme(name)?;
-    let updated = frontmatter::apply_managed(&current).ok_or_else(|| {
-        let path = readme_path(name);
-        format!("{}: frontmatter is not closed. Not updated", path.display())
-    })?;
+    let updated = frontmatter::apply_managed(&current)
+        .map_err(|e| format!("{}: {e}. Not updated", readme_path(name).display()))?;
     update_readme(name, &current, &updated)
 }
 
 /// プロジェクトを削除する。`~/.memm/` の直下以外は消さない。
 pub fn remove(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+    if !is_removable(name) {
         return Err(format!("cannot remove '{name}': invalid name"));
     }
     fs::remove_dir_all(dir(name)).map_err(|e| format!("cannot remove {name}: {e}"))
+}
+
+/// `~/.memm` そのものや、その外を指さない名前か。
+fn is_removable(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.starts_with('.')
 }
 
 /// `~/.memm/<name>/` 配下のパスから <name> を求める。
@@ -217,6 +278,37 @@ mod tests {
         assert_eq!(got, vec![format!("{r}/a"), format!("{r}/b")]);
         assert!(lookup_candidates(&[format!("{r}/nope")]).is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn links_are_neither_read_nor_followed() {
+        let root = std::env::temp_dir().join(format!("memm-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (outside, readme) = (root.join("outside"), root.join("README.md"));
+        fs::write(&outside, "x").unwrap();
+        std::os::unix::fs::symlink(&outside, &readme).unwrap();
+        assert!(open_regular(&readme).is_err() && replace_file(&readme, "y").is_err());
+        assert!(open_regular(&root).is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "x");
+
+        fs::remove_file(&readme).unwrap();
+        fs::write(&readme, "old").unwrap();
+        fs::set_permissions(&readme, fs::Permissions::from_mode(0o600)).unwrap();
+        replace_file(&readme, "new").unwrap();
+        assert_eq!(fs::read_to_string(&readme).unwrap(), "new");
+        let mode = fs::metadata(&readme).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2); // 一時ファイルを残さない
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_direct_children_are_removable() {
+        for name in ["", ".", "..", ".x", "/", "a/b", "../a"] {
+            assert!(!is_removable(name), "{name}");
+        }
+        assert!(is_removable("Old_Name"));
     }
 
     #[test]

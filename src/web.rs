@@ -1,15 +1,22 @@
-//! プロジェクトの Markdown を読むためのビューアー。読み取り専用。
+//! プロジェクトの Markdown を読むためのビューアー。できる操作は、エージェントの終了だけ。ファイルには書き込まない。
 //!
 //! 安全面:
 //! - 127.0.0.1 だけで待ち受ける(同じネットワークの他人から読まれない)
 //! - Host ヘッダーを確かめる(DNS リバインディングで外部サイトから読まれない)
-//! - 返すのはプロジェクト直下の .md の一覧にあるものだけ(`..` やリンクで外に出られない)
+//! - 終了の依頼は Origin ヘッダーも確かめる(ほかのサイトが送るものは断る)
+//! - 返すのはプロジェクト直下の .md だけ。ファイル名を URL で受け取らないので、外のファイルは指定できない
 //! - Markdown 内の生の HTML は文字として表示し、CSP でスクリプトと外部の読み込みを止める
 
+use crate::db::{Action, Db};
+use crate::frontmatter;
+use crate::launch::{self, Current};
 use pulldown_cmark::{Event, Options, Parser};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
+use tiny_http::Method;
 
+const README: &str = "README.md";
 const HTML: &str = "text/html; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
@@ -26,7 +33,6 @@ struct Reply {
     status: u16,
     content_type: &'static str,
     body: String,
-    location: Option<String>,
 }
 
 impl Reply {
@@ -35,7 +41,6 @@ impl Reply {
             status: 200,
             content_type,
             body,
-            location: None,
         }
     }
     fn error(status: u16, msg: &str) -> Reply {
@@ -43,17 +48,27 @@ impl Reply {
             status,
             content_type: TEXT,
             body: msg.to_string(),
-            location: None,
         }
     }
-    fn redirect(to: String) -> Reply {
-        Reply {
-            status: 302,
-            content_type: TEXT,
-            body: String::new(),
-            location: Some(to),
-        }
-    }
+}
+
+/// 見せるプロジェクトと、DB や設定から読むもの(テストで差し替える)。
+struct Site {
+    dir: PathBuf,
+    project: String,
+    port: u16,
+    actions: fn() -> Vec<Action>,
+    /// 進行中の会話(launch::current_talk)
+    current: fn(&str) -> Option<Current>,
+    /// 番号の会話を終わらせる(launch::request_stop)
+    stop: fn(u32) -> bool,
+}
+
+struct Req<'a> {
+    method: &'a Method,
+    host: Option<&'a str>,
+    origin: Option<&'a str>,
+    url: &'a str,
 }
 
 /// サーバーを別スレッドで起動し、ブラウザで開く。ポートが使用中なら次の空きを使う。
@@ -63,14 +78,20 @@ pub fn serve(dir: &Path, project: &str, port: u16) -> Result<(), String> {
     for p in port..=last {
         match tiny_http::Server::http(("127.0.0.1", p)) {
             Ok(server) => {
-                let dir = dir.to_path_buf();
-                let project = project.to_string();
+                let site = Site {
+                    dir: dir.to_path_buf(),
+                    project: project.to_string(),
+                    port: p,
+                    actions: saved_actions,
+                    current: launch::current_talk,
+                    stop: launch::request_stop,
+                };
                 std::thread::spawn(move || {
                     for rq in server.incoming_requests() {
-                        respond(rq, &dir, &project, p);
+                        respond(rq, &site);
                     }
                 });
-                let url = format!("http://localhost:{p}/");
+                let url = format!("http://127.0.0.1:{p}/");
                 crate::ui::link("viewer", &url);
                 open_browser(&url);
                 return Ok(());
@@ -89,21 +110,26 @@ fn open_browser(url: &str) {
     } else {
         "xdg-open"
     };
-    let _ = std::process::Command::new(prog)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let mut cmd = Command::new(prog);
+    cmd.arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // ブラウザが終わるまで戻らない環境でも、エージェントの起動を待たせない
+    std::thread::spawn(move || cmd.status());
 }
 
-fn respond(rq: tiny_http::Request, dir: &Path, project: &str, port: u16) {
-    let is_get = *rq.method() == tiny_http::Method::Get;
-    let host = rq
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Host"))
-        .map(|h| h.value.as_str().to_string());
-    let reply = route(is_get, host.as_deref(), rq.url(), dir, project, port);
+fn respond(rq: tiny_http::Request, site: &Site) {
+    let value = |name: &'static str| {
+        let header = rq.headers().iter().find(|h| h.field.equiv(name));
+        header.map(|h| h.value.as_str())
+    };
+    let reply = site.route(&Req {
+        method: rq.method(),
+        host: value("Host"),
+        origin: value("Origin"),
+        url: rq.url(),
+    });
 
     let header = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).ok();
     let mut resp = tiny_http::Response::from_string(reply.body).with_status_code(reply.status);
@@ -116,10 +142,6 @@ fn respond(rq: tiny_http::Request, dir: &Path, project: &str, port: u16) {
             "Content-Security-Policy",
             "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ),
-        reply
-            .location
-            .as_deref()
-            .and_then(|l| header("Location", l)),
     ];
     for h in headers.into_iter().flatten() {
         resp.add_header(h);
@@ -127,61 +149,46 @@ fn respond(rq: tiny_http::Request, dir: &Path, project: &str, port: u16) {
     let _ = rq.respond(resp);
 }
 
-fn route(
-    is_get: bool,
-    host: Option<&str>,
-    url: &str,
-    dir: &Path,
-    project: &str,
-    port: u16,
-) -> Reply {
-    let allowed = [format!("localhost:{port}"), format!("127.0.0.1:{port}")];
-    if !host.is_some_and(|h| allowed.iter().any(|a| a == h)) {
-        return Reply::error(403, "forbidden");
-    }
-    if !is_get {
-        return Reply::error(405, "method not allowed");
-    }
-    let path = url.split(['?', '#']).next().unwrap_or("");
-    if let Some((_, kind, body)) = ASSETS.iter().find(|(p, _, _)| *p == path) {
-        return Reply::ok(kind, body.to_string());
-    }
-    let files = md_files(dir);
-    match path {
-        "/" => match files.first() {
-            Some((name, _)) => Reply::redirect(format!("/view/{}", percent_encode(name))),
-            None => Reply::ok(
-                HTML,
-                page(project, &files, None, "<p>Markdown がありません</p>"),
-            ),
-        },
-        "/api/state" => Reply::ok("application/json", state_json(&files)),
-        _ => match path.strip_prefix("/view/") {
-            Some(encoded) => view(encoded, &files, dir, project),
-            None => Reply::error(404, "not found"),
-        },
-    }
+/// 開くたびに読むので、追加した action もすぐに出る。
+fn saved_actions() -> Vec<Action> {
+    Db::open()
+        .and_then(|db| db.list_actions())
+        .unwrap_or_default()
 }
 
-fn view(encoded: &str, files: &[(String, u128)], dir: &Path, project: &str) -> Reply {
-    let Some(name) = percent_decode(encoded) else {
-        return Reply::error(400, "bad request");
-    };
-    // 一覧にある名前だけを開く。`..` や `/` を含む名前は一覧に出ないので、ここで弾かれる
-    if !files.iter().any(|(n, _)| *n == name) {
-        return Reply::error(404, "not found");
-    }
-    match std::fs::read_to_string(dir.join(&name)) {
-        Ok(text) => Reply::ok(
-            HTML,
-            page(project, files, Some(&name), &render_markdown(&text)),
-        ),
-        Err(_) => Reply::error(404, "not found"),
+impl Site {
+    fn route(&self, rq: &Req) -> Reply {
+        let port = self.port;
+        let allowed = [format!("localhost:{port}"), format!("127.0.0.1:{port}")];
+        let Some(host) = rq.host.filter(|h| allowed.iter().any(|a| a == h)) else {
+            return Reply::error(403, "forbidden");
+        };
+        let path = rq.url.split(['?', '#']).next().unwrap_or("");
+        match (rq.method, path) {
+            (Method::Get, "/") => Reply::ok(HTML, self.page()),
+            (Method::Get, "/api/state") => Reply::ok(TEXT, self.state(&md_files(&self.dir))),
+            (Method::Get, _) => match ASSETS.iter().find(|(p, _, _)| *p == path) {
+                Some((_, kind, body)) => Reply::ok(kind, body.to_string()),
+                None => Reply::error(404, "not found"),
+            },
+            (Method::Post, "/api/stop") if rq.origin != Some(format!("http://{host}").as_str()) => {
+                Reply::error(403, "forbidden")
+            }
+            // 古い画面から、後に始めた別の会話を終わらせないように、番号を確かめる
+            (Method::Post, "/api/stop") => {
+                let id = rq.url.split_once('?').and_then(|(_, id)| id.parse().ok());
+                match id.is_some_and(self.stop) {
+                    true => Reply::ok(TEXT, String::new()),
+                    false => Reply::error(409, "not running"),
+                }
+            }
+            _ => Reply::error(405, "method not allowed"),
+        }
     }
 }
 
 /// プロジェクト直下の .md(通常のファイルだけ。シンボリックリンクは除く)。
-/// README, RESULTS, NOTES を先に、残りは名前順。
+/// README, NOTE, PLAN を先に、残りは名前順。
 fn md_files(dir: &Path) -> Vec<(String, u128)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return vec![];
@@ -190,90 +197,135 @@ fn md_files(dir: &Path) -> Vec<(String, u128)> {
         .flatten()
         .filter_map(|e| {
             let meta = std::fs::symlink_metadata(e.path()).ok()?;
-            if !meta.is_file() {
-                return None;
-            }
             let name = e.file_name().into_string().ok()?;
-            if !name.to_ascii_lowercase().ends_with(".md") || name.starts_with('.') {
+            let is_md = name.to_ascii_lowercase().ends_with(".md") && !name.starts_with('.');
+            if !meta.is_file() || !is_md {
                 return None;
             }
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            Some((name, mtime))
+            let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            Some((name, modified.as_millis()))
         })
         .collect();
-    let rank = |n: &str| match n {
-        "README.md" => 0,
-        "RESULTS.md" => 1,
-        "NOTES.md" => 2,
-        _ => 3,
+    let rank = |n: &str| {
+        let order = [README, "NOTE.md", "PLAN.md"];
+        order.iter().position(|o| *o == n).unwrap_or(order.len())
     };
-    files.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then(a.0.cmp(&b.0)));
+    files.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then(a.cmp(b)));
     files
 }
 
-fn state_json(files: &[(String, u128)]) -> String {
-    let items: Vec<String> = files
-        .iter()
-        .map(|(n, t)| format!("[\"{}\",{t}]", json_escape(n)))
-        .collect();
-    format!("[{}]", items.join(","))
+impl Site {
+    /// 1行目は進行中の会話、続けてファイルの一覧と更新時刻。ブラウザは、前と違うかどうかだけを見る。
+    fn state(&self, files: &[(String, u128)]) -> String {
+        let talk = (self.current)(&self.project)
+            .map(|c| format!("{} {} {}", c.id, c.action, c.stopping))
+            .unwrap_or_default();
+        let files: String = files.iter().map(|(n, t)| format!("{n} {t}\n")).collect();
+        format!("{talk}\n{files}")
+    }
+
+    /// README を上に、残りのファイルをタブにして、1ページにまとめる。
+    fn page(&self) -> String {
+        let (mut header, mut tabs, mut sections) = (String::new(), String::new(), String::new());
+        // 読む前の状態を渡す。読んだ直後の変更も、次の確認で見つけられる
+        let files = md_files(&self.dir);
+        let state = html_escape(&self.state(&files));
+        for (name, _) in files {
+            let Ok(bytes) = std::fs::read(self.dir.join(&name)) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let (frontmatter, body) = render_markdown(&text);
+            if name == README {
+                header = format!(
+                    "<header><article>{body}</article><aside>{frontmatter}</aside></header>"
+                );
+                continue;
+            }
+            let label = html_escape(&name[..name.len() - ".md".len()]);
+            let href = percent_encode(&name);
+            tabs.push_str(&format!("<a href=\"#{href}\">{label}</a>"));
+            sections.push_str(&format!("<section>{frontmatter}{body}</section>"));
+        }
+        let nav = if tabs.is_empty() {
+            String::new()
+        } else {
+            format!("<nav>{tabs}</nav>")
+        };
+        if header.is_empty() && tabs.is_empty() {
+            sections = "<section><p>Markdown がありません</p></section>".to_string();
+        }
+        let head: String = ASSETS
+            .iter()
+            .map(|(path, kind, _)| match *kind {
+                CSS => format!("<link rel=\"stylesheet\" href=\"{path}\">"),
+                _ => format!("<script defer src=\"{path}\"></script>"),
+            })
+            .collect();
+        let title = html_escape(&self.project);
+        let actions = action_list(&(self.actions)(), (self.current)(&self.project).as_ref());
+        format!(
+            "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>{head}</head>\
+         <body data-state=\"{state}\">{header}{nav}<main>{sections}</main>{actions}</body></html>"
+        )
+    }
 }
 
-fn page(project: &str, files: &[(String, u128)], current: Option<&str>, content: &str) -> String {
-    let nav: String = files
+/// action の一覧。隅のボタンで開く。実行や編集はできない。進行中の会話だけ、押して終了できる。
+fn action_list(actions: &[Action], current: Option<&Current>) -> String {
+    let button = current.map_or(String::new(), |c| {
+        let (disabled, label) = match c.stopping {
+            true => (" disabled", "終了中…"),
+            false => ("", "進行中"),
+        };
+        format!(
+            "<button class=\"stop\" data-talk=\"{}\" title=\"終了して、ターミナルで次を選ぶ\"{disabled}>{label}</button>",
+            c.id
+        )
+    });
+    let running = current.map(|c| &c.action);
+    let mut items: String = actions
         .iter()
-        .map(|(n, _)| {
-            let cls = if Some(n.as_str()) == current {
-                " class=\"cur\""
-            } else {
-                ""
+        .map(|a| {
+            let (class, stop) = match running == Some(&a.name) {
+                true => (" class=\"running\"", button.as_str()),
+                false => ("", ""),
             };
-            let shown = &n[..n.len() - ".md".len()];
+            let [name, description, prompt] =
+                [&a.name, &a.description, &a.prompt].map(|s| html_escape(s));
             format!(
-                "<a href=\"/view/{}\"{cls}>{}</a>",
-                percent_encode(n),
-                html_escape(shown)
+                "<div{class}><details><summary><code>:{name}</code> {description}</summary><pre>{prompt}</pre></details>{stop}</div>"
             )
         })
         .collect();
-    let title = match current {
-        Some(c) => format!("{} - {}", html_escape(c), html_escape(project)),
-        None => html_escape(project),
-    };
-    let head: String = ASSETS
-        .iter()
-        .map(|(path, kind, _)| match *kind {
-            CSS => format!("<link rel=\"stylesheet\" href=\"{path}\">"),
-            _ => format!("<script defer src=\"{path}\"></script>"),
-        })
-        .collect();
+    // もう一覧にない action の会話
+    if let Some(name) = running
+        && !actions.iter().any(|a| a.name == *name)
+    {
+        items.insert_str(
+            0,
+            &format!("<div><p>{}</p>{button}</div>", html_escape(name)),
+        );
+    }
     format!(
-        "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>{title}</title>{head}</head>\
-         <body><nav>{nav}</nav><main>{content}</main></body></html>"
+        "<button class=\"corner\" popovertarget=\"actions\" title=\"actions\" aria-label=\"actions\">⚡</button>\
+         <div id=\"actions\" popover>{items}</div>"
     )
 }
 
-fn render_markdown(text: &str) -> String {
-    let (fm, body) = crate::frontmatter::split(text);
-    let mut out = String::new();
-    if let Some(fm) = fm {
-        out.push_str(&format!(
-            "<pre class=\"fm\"><code>{}</code></pre>",
-            html_escape(fm)
-        ));
-    }
+/// (frontmatter, 本文) の HTML。frontmatter がなければ空。
+fn render_markdown(text: &str) -> (String, String) {
+    let (fm, body) = frontmatter::split(text);
+    let fm = fm.map(|fm| format!("<pre class=\"fm\"><code>{}</code></pre>", html_escape(fm)));
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(body, opts).map(|ev| match ev {
         Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
         e => e,
     });
+    let mut out = String::new();
     pulldown_cmark::html::push_html(&mut out, parser);
-    out
+    (fm.unwrap_or_default(), out)
 }
 
 fn html_escape(s: &str) -> String {
@@ -285,19 +337,6 @@ fn html_escape(s: &str) -> String {
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
             '\'' => o.push_str("&#39;"),
-            c => o.push(c),
-        }
-    }
-    o
-}
-
-fn json_escape(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
             c => o.push(c),
         }
     }
@@ -316,28 +355,10 @@ fn percent_encode(s: &str) -> String {
         .collect()
 }
 
-fn percent_decode(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
 
     const PORT: u16 = 3000;
     const HOST: Option<&str> = Some("localhost:3000");
@@ -348,65 +369,171 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(
             d.join("README.md"),
-            "---\nlookupDirs: []\n---\n\n# p\n\n指示です\n",
+            "---\nlookup: []\n---\n\n# p\n\n指示です\n",
         )
         .unwrap();
-        fs::write(d.join("NOTES.md"), "# NOTES\n<script>alert(1)</script>\n").unwrap();
+        fs::write(d.join("NOTE.md"), "# NOTE\n<script>alert(1)</script>\n").unwrap();
         fs::write(d.join("メモ.md"), "日本語\n").unwrap();
-        fs::write(d.join("secret.txt"), "no").unwrap();
+        fs::write(d.join("PLAN.md"), "# PLAN\n").unwrap();
+        fs::write(d.join("secret.txt"), "himitsu").unwrap();
         d
     }
 
+    fn actions() -> Vec<Action> {
+        vec![Action {
+            name: "review".to_string(),
+            description: "<b>見る</b>".to_string(),
+            prompt: "1行目\n</pre><script>x</script>".to_string(),
+        }]
+    }
+
+    fn talk(action: &str) -> Current {
+        Current {
+            id: 7,
+            action: action.to_string(),
+            stopping: false,
+        }
+    }
+
+    fn site(dir: &Path) -> Site {
+        Site {
+            dir: dir.to_path_buf(),
+            project: "p".to_string(),
+            port: PORT,
+            actions,
+            current: |_| Some(talk("review")),
+            stop: |id| id == 7,
+        }
+    }
+
+    fn send(dir: &Path, method: Method, host: Option<&str>, url: &str) -> Reply {
+        let method = &method;
+        site(dir).route(&Req {
+            method,
+            host,
+            origin: None,
+            url,
+        })
+    }
+
     fn get(dir: &Path, url: &str) -> Reply {
-        route(true, HOST, url, dir, "p", PORT)
+        send(dir, Method::Get, HOST, url)
+    }
+
+    fn post(dir: &Path, url: &str, origin: Option<&str>) -> u16 {
+        let method = &Method::Post;
+        site(dir)
+            .route(&Req {
+                method,
+                host: HOST,
+                origin,
+                url,
+            })
+            .status
     }
 
     #[test]
-    fn rejects_foreign_host_and_non_get() {
+    fn rejects_foreign_host_and_other_methods() {
         let d = project_dir("host");
+        let status = |method, host, url| send(&d, method, host, url).status;
         assert_eq!(
-            route(true, Some("evil.example:3000"), "/api/state", &d, "p", PORT).status,
+            status(Method::Get, Some("evil.example:3000"), "/api/state"),
             403
         );
-        assert_eq!(route(true, None, "/", &d, "p", PORT).status, 403);
+        assert_eq!(status(Method::Get, None, "/"), 403);
+        assert_eq!(status(Method::Get, Some("localhost:3001"), "/"), 403);
         assert_eq!(
-            route(true, Some("localhost:3001"), "/", &d, "p", PORT).status,
-            403
-        );
-        assert_eq!(
-            route(true, Some("127.0.0.1:3000"), "/api/state", &d, "p", PORT).status,
+            status(Method::Get, Some("127.0.0.1:3000"), "/api/state"),
             200
         );
-        assert_eq!(route(false, HOST, "/", &d, "p", PORT).status, 405);
+        assert_eq!(status(Method::Post, HOST, "/"), 405);
+        assert_eq!(status(Method::Options, HOST, "/api/stop"), 405);
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn root_redirects_to_readme() {
-        let d = project_dir("root");
-        let r = get(&d, "/");
-        assert_eq!(r.status, 302);
-        assert_eq!(r.location.as_deref(), Some("/view/README.md"));
+    fn readme_is_on_top_and_the_rest_are_tabs() {
+        let d = project_dir("page");
+        let body = get(&d, "/").body;
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in {body}"));
+        let order = [
+            "<header><article><h1>p</h1>",
+            "<aside><pre class=\"fm\"><code>lookup: []",
+            "<nav><a href=\"#NOTE.md\">NOTE</a><a href=\"#PLAN.md\">PLAN</a>",
+            ">メモ</a></nav>",
+            "<section><h1>PLAN</h1>",
+            "<section><p>日本語</p>",
+        ];
+        assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])));
+        assert!(!body.contains("#README.md"));
+        assert!(!body.contains("himitsu"));
+        let state = html_escape(&get(&d, "/api/state").body);
+        assert!(body.contains(&format!("data-state=\"{state}\"")));
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn only_listed_markdown_files_are_served() {
+    fn actions_are_listed_as_text() {
+        let d = project_dir("actions");
+        let body = get(&d, "/").body;
+        assert!(body.contains("<code>:review</code> &lt;b&gt;見る&lt;/b&gt;</summary>"));
+        assert!(body.contains("<pre>1行目\n&lt;/pre&gt;&lt;script&gt;x"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_the_current_talk_can_be_stopped() {
+        let list = |current: Option<Current>| action_list(&actions(), current.as_ref());
+        assert!(!list(None).contains("class=\"stop\""));
+        let running = list(Some(talk("review")));
+        assert!(running.contains("</details><button class=\"stop\" data-talk=\"7\""));
+        assert_eq!(running.matches("進行中").count(), 1);
+        assert!(list(Some(talk("<x>"))).contains("<p>&lt;x&gt;</p><button"));
+        let stopping = Current {
+            stopping: true,
+            ..talk("review")
+        };
+        assert!(list(Some(stopping)).contains(" disabled>終了中…</button>"));
+
+        let d = project_dir("stop");
+        let own = Some("http://localhost:3000");
+        assert_eq!(post(&d, "/api/stop?7", own), 200);
+        for url in ["/api/stop?6", "/api/stop?x", "/api/stop"] {
+            assert_eq!(post(&d, url, own), 409, "{url}");
+        }
+        assert_eq!(post(&d, "/api/stop?7", Some("https://evil.example")), 403);
+        assert_eq!(post(&d, "/api/stop?7", None), 403);
+        assert_eq!(get(&d, "/api/stop").status, 404);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn page_without_files_or_tabs() {
+        let d = project_dir("few");
+        for f in ["NOTE.md", "PLAN.md", "メモ.md"] {
+            fs::remove_file(d.join(f)).unwrap();
+        }
+        assert!(!get(&d, "/").body.contains("<nav>"));
+        fs::remove_file(d.join("README.md")).unwrap();
+        assert!(get(&d, "/").body.contains("Markdown がありません"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn files_cannot_be_requested_by_name() {
         let d = project_dir("files");
-        assert_eq!(get(&d, "/view/README.md").status, 200);
-        assert_eq!(get(&d, "/view/secret.txt").status, 404);
-        assert_eq!(get(&d, "/view/..%2F..%2Fetc%2Fpasswd").status, 404);
-        assert_eq!(get(&d, "/view/../README.md").status, 404);
-        assert_eq!(get(&d, "/view/%2e%2e%2fREADME.md").status, 404);
-        assert_eq!(get(&d, "/view/%zz").status, 400);
-        assert_eq!(get(&d, "/other").status, 404);
-        let r = get(&d, &format!("/view/{}", percent_encode("メモ.md")));
-        assert_eq!(r.status, 200);
-        assert!(r.body.contains("日本語"));
+        for url in [
+            "/README.md",
+            "/secret.txt",
+            "/../README.md",
+            "/view/README.md",
+            "/%2e%2e%2fx",
+        ] {
+            assert_eq!(get(&d, url).status, 404, "{url}");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinks_are_not_served() {
         let d = project_dir("link");
@@ -415,7 +542,7 @@ mod tests {
             .join(format!("memm-web-outside-{}.md", std::process::id()));
         fs::write(&outside, "外のファイル").unwrap();
         std::os::unix::fs::symlink(&outside, d.join("link.md")).unwrap();
-        assert_eq!(get(&d, "/view/link.md").status, 404);
+        assert!(!get(&d, "/").body.contains("外のファイル"));
         assert!(!get(&d, "/api/state").body.contains("link.md"));
         let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&d);
@@ -424,7 +551,7 @@ mod tests {
     #[test]
     fn assets_are_served_and_linked() {
         let d = project_dir("assets");
-        let page = get(&d, "/view/README.md").body;
+        let page = get(&d, "/").body;
         for (path, kind, _) in ASSETS {
             let r = get(&d, path);
             assert_eq!((r.status, r.content_type), (200, kind));
@@ -437,45 +564,39 @@ mod tests {
     #[test]
     fn raw_html_is_not_rendered() {
         let d = project_dir("html");
-        let r = get(&d, "/view/NOTES.md");
-        assert!(!r.body.contains("<script>alert"));
-        assert!(r.body.contains("&lt;script&gt;"));
+        fs::write(d.join("\"><img src=x>.md"), "x").unwrap();
+        let body = get(&d, "/").body;
+        assert!(!body.contains("<script>alert"));
+        assert!(body.contains("&lt;script&gt;"));
+        assert!(!body.contains("<img"));
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn renders_frontmatter_and_body() {
-        let html = render_markdown("---\nlookupDirs: []\n---\n\n# p\n\n本文 **太字**\n");
-        assert!(html.starts_with("<pre class=\"fm\"><code>lookupDirs: []\n</code></pre>"));
-        assert!(html.contains("<h1>p</h1>"));
-        assert!(html.contains("<strong>太字</strong>"));
-        assert!(render_markdown("# a\n").contains("<h1>a</h1>"));
-        assert!(!render_markdown("---\nfoo\n").contains("class=\"fm\""));
+    fn splits_frontmatter_from_body() {
+        let (fm, body) = render_markdown("---\na: <b>\n---\n\n# p\n\n本文 **太字**\n");
+        assert_eq!(fm, "<pre class=\"fm\"><code>a: &lt;b&gt;\n</code></pre>");
+        assert!(body.contains("<h1>p</h1>") && body.contains("<strong>太字</strong>"));
+        assert_eq!(render_markdown("---\nfoo\n").0, "");
     }
 
     #[test]
     fn state_changes_when_files_change() {
         let d = project_dir("state");
         let before = get(&d, "/api/state").body;
-        assert!(before.starts_with("[[\"README.md\","));
+        assert!(before.starts_with("7 review false\nREADME.md "));
         assert!(!before.contains("secret.txt"));
-        fs::write(d.join("RESULTS.md"), "# RESULTS\n").unwrap();
-        let after = get(&d, "/api/state").body;
-        assert_ne!(before, after);
-        assert!(after.contains("RESULTS.md"));
+        fs::write(d.join("TODO.md"), "# TODO\n").unwrap();
+        assert_ne!(before, get(&d, "/api/state").body);
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn escaping_helpers() {
-        assert_eq!(
-            percent_decode(&percent_encode("メモ a/b.md")).as_deref(),
-            Some("メモ a/b.md")
-        );
+        assert_eq!(percent_encode("メ a/b.md"), "%E3%83%A1%20a%2Fb.md");
         assert_eq!(
             html_escape("<a href=\"x\">&'"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
         );
-        assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\u000a");
     }
 }

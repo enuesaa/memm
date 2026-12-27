@@ -5,19 +5,19 @@ Claude Code / Codex / kiro-cli など、コーディングエージェントを�
 
 ```bash
 cargo install --path .
-memm config set lookup.roots "~/repos"   # lookupDirs の候補を探す場所
+memm config set lookup.roots "~/repos"   # lookup の候補を探す場所
 memm new
 ```
 
 ## 構成
 
 ```
-~/.memm/<name>/            # プロジェクト
-├── README.md              # 人間用。指示と、エージェントへの案内(frontmatter)
-├── RESULTS.md             # エージェント用。結論と成果物(決定事項を含む)
-└── NOTES.md               # エージェント用。経緯、調査、メモ
-
-~/.config/memm/memm.db     # 設定と action(sqlite)
+~/.memm/
+├── memm.db                # 設定、action、最後の会話の種類(sqlite)
+└── <name>/                # プロジェクト
+    ├── README.md          # 人間用。指示と、エージェントへの案内(frontmatter)
+    ├── NOTE.md            # agent用。メモと未決事項(議論で後回しにしたこと)
+    └── PLAN.md            # agent用。計画と、作業のチェックリスト
 ```
 
 - プロジェクト名はディレクトリ名。小文字英数とハイフン。
@@ -32,23 +32,25 @@ memm new
 | `memm new`(`n`) | 新規作成 |
 | `memm resume [name]`(`r`) | 再開。名前を省くと一覧から選ぶ |
 | `memm prune` | 一覧から複数選んで削除する |
-| `memm :<action>` | action を実行。`memm :` で一覧 |
+| `memm :<action> [補足]` | action を実行。補足はプロンプトの後ろに付く。`memm :` で一覧 |
 | `memm action add [name] [-d <説明>]` | action を追加。省いたものは順に聞く |
 | `memm action edit [name]` | action を編集。名前を省くと一覧から選ぶ |
 | `memm action rm <name>`、`ls` | action の削除、一覧 |
+| `memm config` | 設定画面。一覧から選んで直す。値を空にすると既定値に戻る |
 | `memm config ls` | 設定の一覧 |
 | `memm config get / unset <key>`、`set <key> <value>` | 設定の表示、既定値に戻す、変更 |
 
 ### `memm new`
 
 1. **name**: プロジェクト名。
-2. **lookupDirs**: エージェントに見に行かせるディレクトリ。候補は `lookup.roots` の直下。選ばなくてもよい。
-3. **聞き取り**: 聞き取り用のエージェントが、話した内容を README の本文に書き取る。解釈、提案、調査はしない。
-4. 本番のエージェントを新規セッションで起動する。README に指示がなければ、その前にキーボードで入力させる。
+2. **lookup**: エージェントに見に行かせるディレクトリ。候補は `lookup.roots` の直下。選ばなくてもよい。`lookup.roots` が空なら聞かない。
+3. **聞き取り**: 聞き取り用のエージェントが、話した内容を README の本文に、目的を `purpose` に書き取る。解釈、提案、調査はしない。両方が書かれて3秒たつと、自動で終了する。
+4. README に指示がなければ、キーボードで入力させる。
+5. ビューアーを開き、議論の相手になるエージェントを新規セッションで起動する。
 
 ### `memm resume`
 
-frontmatter の `files` と `forAgents` を最新の内容に更新し、`resume` のコマンドで起動する。3秒以内に失敗したら、再開できる会話がないとみなして `new` のコマンドで起動し直す。
+frontmatter の `files` を最新の内容に更新し、`resume` のコマンドで起動する。3秒以内に失敗したら、再開できる会話がないとみなして `new` のコマンドで起動し直す。
 
 ### 一覧の操作
 
@@ -58,9 +60,18 @@ frontmatter の `files` と `forAgents` を最新の内容に更新し、`resume
 
 ### action
 
-プロジェクトは調査だけを行う。`lookupDirs` を変更させるときは、最初からある `memm :modify` を使う。調査の結論に沿って修正させる action で、`memm action edit modify` で内容を変えられ、`memm action rm modify` で元に戻る。
+名前を付けたプロンプト。`~/.memm/<name>/` の配下で打つとそのプロジェクトで、それ以外では一覧から選んで実行する。常に新規セッションで、README を読ませた後に action の内容を続ける。それまでの会話は引き継がないので、続きに必要なことはファイルに書かれている必要がある。
 
-名前を付けたプロンプト。`~/.memm/<name>/` の配下で打つとそのプロジェクトで、それ以外では一覧から選んで実行する。常に新規セッションで、README を読ませた後に action の内容を続ける。
+最初から次の2つがある。エージェントは普段は議論だけを行い、計画と変更は action で頼む。
+
+| action | 内容 |
+|---|---|
+| `memm :plan` | 議論をもとに、計画と作業のチェックリストを `PLAN.md` に書く |
+| `memm :apply` | 計画に沿って、`lookup` のディレクトリの中身を変更する |
+
+議論の途中で使うときは、エージェントの入力欄に `!memm :plan` と打つ(`!` でコマンドを実行できるエージェントの場合)。新しいエージェントは起動せず、依頼文がその会話に出力されるので、議論の流れを引き継いだまま進められる。
+
+どれも `memm action edit <name>` で書き換えられ、`memm action rm <name>` で最初の内容に戻る。
 
 プロンプトは複数行で書ける。Enter で改行、Ctrl-S で保存、Esc でキャンセル(書きかけなら、もう一度押すと捨てる)。
 
@@ -68,16 +79,16 @@ frontmatter の `files` と `forAgents` を最新の内容に更新し、`resume
 
 ```yaml
 ---
-lookupDirs:                        # 見に行くディレクトリ
+purpose: "新しい版に上げるか決めたい"  # 何のためか。聞き取りで書く
+lookup:                            # 見に行くディレクトリ
   - path: "~/repos/memm"
     note: CLI 本体                 # 任意
 files: ...                         # memm が管理する
-forAgents: ...                     # memm が管理する
 ---
 ```
 
 - エージェントへの案内であり、許可や制限ではない。エージェントの権限の設定(auto mode など)とは関係しない。
-- `lookupDirs` と本文は、直接編集してよい。`files` と `forAgents` は `memm resume` のたびに上書きされる。
+- `purpose`、`lookup`、本文は、直接編集してよい。`lookup` は、ビューアーから会話を終了した後の一覧でも選び直せる。`files` は、`memm resume` と action のたびに上書きされる。
 
 ## 設定
 
@@ -87,7 +98,7 @@ forAgents: ...                     # memm が管理する
 | `agents.<name>.new` | 下の表 | 新規起動のコマンド |
 | `agents.<name>.resume` | 下の表 | 再開起動のコマンド |
 | `editor` | `web` | `web` は内蔵のビューアー。それ以外は `<editor> .` で開く(例: `code`) |
-| `lookup.roots` | (空) | lookupDirs の候補を探すディレクトリ。カンマ区切りで複数指定できる |
+| `lookup.roots` | (空) | lookup の候補を探すディレクトリ。カンマ区切りで複数指定できる |
 | `web.port` | `28417` | ビューアーのポート。使用中なら次の空きを使う |
 
 | エージェント | new | resume |
@@ -101,33 +112,44 @@ forAgents: ...                     # memm が管理する
 
 ## ビューアー
 
-プロジェクト直下の `.md` をブラウザで読む。読み取り専用で、エージェントが動いている間だけ動く。ファイルが変わると自動で更新される。
+プロジェクト直下の `.md` をブラウザで読む。README を上に、その frontmatter を右に、残りのファイルをタブで下に置く。右下の ⚡ で action の一覧と、進行中の会話が分かる(最初に始まる議論は `:plan` として扱う)。エージェントが動いている間だけ動く。「進行中」を2回押すと、エージェントだけを終了し、ターミナルで次を選べる。action を選ぶと新しいエージェントが起動し、`resume` なら元の会話に戻る。`lookup` では見に行くディレクトリを選び直せる(Claude Code なら、`resume` で戻ったときに変更を伝える)。ビューアーは開いたまま。エージェントを普通に終了すれば、memm も終わる。ファイルへの書き込みはしない。ファイルが変わると自動で更新される。
 
 - 変換は `pulldown-cmark`。見た目は `assets/` の自前の CSS で決める。バイナリに埋め込み、外部からは読み込まない。
-- `127.0.0.1` だけで待ち受け、`Host` ヘッダーを確かめる。Markdown の中の生の HTML は文字として表示する。
+- `127.0.0.1` だけで待ち受け、`Host` ヘッダーを確かめる。終了の依頼は `Origin` ヘッダーも確かめ、ほかのサイトからの操作を断る。Markdown の中の生の HTML は文字として表示する。
 
 ## 開発
 
 - 端末の表示は `ratatui` に揃える。色は `src/theme.rs` だけで決め、1つの色に1つの役割を持たせる。
-- 一覧の前の空行は `memm` だけ。サブコマンドでは入れない。
+- 一覧の前の空行は、`memm` と、会話を終了した後の一覧だけ。サブコマンドでは入れない。
 - 他の人が書いたファイルは、ライセンスが許していてもリポジトリに置かない。ライブラリは Cargo の依存として使う。
+- frontmatter の `files` の文言は、意図して決めたもの。レビューやリファクタリングで変えない。変えるのは、作者が頼んだときだけ。
+
+  ```yaml
+  files:
+    README.md: 人間用
+    PLAN.md: agent用。計画
+    NOTE.md: agent用。メモと未決事項
+  ```
 - CI は `cargo fmt --check`、`cargo clippy`、`cargo test`。
-- CLI の表示は英語。エージェントに渡すプロンプトと README の雛形は日本語。
+- CLI の表示は英語。ただし、action の説明と、会話を終了した後の一覧の説明は日本語。エージェントに渡すプロンプトと README の雛形は日本語。
 
 ## 未実装
 
-- 再開時に lookupDirs を足すダイアログ。
 - `memm doc`(frontmatter のスキーマを表示)と `memm check`(検証)。今は未知のキーを無視する。
 - 利用履歴の DB 記録。
-- lookupDirs の `note` の表示。
+- lookup の `note` の表示。
 
 ## 既知の問題
 
 - `memm new` を聞き取りの途中で止めると、プロジェクトのディレクトリが残る。そのあと `memm resume` すると、聞き取りのセッションが再開される。
-- 古い版のプロジェクトに残っている `dirs:` は読まない。手で `lookupDirs` に直す。
+- `claude -c` のような再開は、ディレクトリの最後の会話を開く。action の後に `memm resume` すると、議論ではなく action の会話が再開される。
+- エージェントを `exec` しないシェルスクリプトで包むと、「進行中」から終了しても本体が残り、キー入力を取り合う。包むときは `exec` で起動する。
+- ビューアーは、同じマシンにログインできる別の利用者からは守らない。
+- `lookup` を選び直すと、残したディレクトリの `path` と `note` 以外(コメントや独自のキー)は消える。
+- 一部の絵文字(肌の色や家族など)を入力すると、カーソルの位置がずれる。
 
 ## 見送った案
 
 - 作業中のリポジトリに `.memm` ファイルを置いて、`~/.memm/<name>` へ sync する案。
-- Web エディタ。ビューアーは、あえて読み取り専用にした。
+- Web エディタ。ビューアーは、あえてファイルに書き込まない。
 - action の再開モードと、`-p` による1回きりの実行。

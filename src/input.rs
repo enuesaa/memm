@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-type Validator = fn(&str) -> Result<(), String>;
+type Validator = Box<dyn Fn(&str) -> Result<(), String>>;
 
 pub struct Input {
     label: String,
@@ -19,11 +19,15 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn new(label: &str, placeholder: &'static str, validate: Validator) -> Input {
+    pub fn new(
+        label: &str,
+        placeholder: &'static str,
+        validate: impl Fn(&str) -> Result<(), String> + 'static,
+    ) -> Input {
         Input {
-            label: label.to_string(),
+            label: plain(label),
             placeholder,
-            validate,
+            validate: Box::new(validate),
             buf: TextBuf::default(),
             error: None,
         }
@@ -32,6 +36,11 @@ impl Input {
     pub fn with_value(mut self, value: &str) -> Input {
         self.buf = TextBuf::new(&plain(value));
         self
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.buf.insert(&plain(text));
+        self.error = None;
     }
 
     /// 表示する質問(値との間の空白を含む)。入力欄に少なくとも幅10を残す。
@@ -113,7 +122,7 @@ impl Prompt for Input {
             }
             KeyCode::Home => self.buf.pos = 0,
             KeyCode::End => self.buf.pos = self.buf.chars.len(),
-            KeyCode::Char(c) if !ctrl => self.on_paste(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Char(c) if !ctrl => self.insert(c.encode_utf8(&mut [0; 4])),
             _ => {
                 if self.buf.edit(code) {
                     self.error = None;
@@ -124,8 +133,7 @@ impl Prompt for Input {
     }
 
     fn on_paste(&mut self, text: &str) {
-        self.buf.insert(&plain(text));
-        self.error = None;
+        self.insert(text.trim_end());
     }
 }
 

@@ -1,6 +1,7 @@
 //! 端末の低い層。インライン表示の対話を動かすループと、1行の出力、表示幅の計算。
 
 use crate::theme::{self, TEXT};
+use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -73,7 +74,7 @@ pub fn run<P: Prompt>(mut prompt: P) -> Option<P::Output> {
         }
         let Ok(ev) = event::read() else { break None };
         match ev {
-            Event::Paste(text) => prompt.on_paste(text.trim_end()),
+            Event::Paste(text) => prompt.on_paste(&text),
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if let Some(done) = prompt.on_key(k.code, k.modifiers) {
                     break done;
@@ -126,6 +127,58 @@ pub fn emit(line: Line) {
         out.push_str(&s.to_string());
     }
     eprintln!("{out}");
+}
+
+/// エージェントを起動する前の端末の状態。
+pub struct Screen {
+    mode: Option<Termios>,
+    row: Option<u16>,
+}
+
+impl Screen {
+    /// エージェントが終わり際に出す案内(再開のコマンドなど)の行数の上限
+    const NOTICE: u16 = 4;
+
+    pub fn save() -> Screen {
+        let mode = tcgetattr(stdin()).ok();
+        let row = require_terminal().ok().and_then(|()| {
+            // 先に行を空けておく。案内が出ても画面が送られず、消す位置がずれない
+            let room = Self::NOTICE + 1;
+            eprint!("{}", "\n".repeat(room as usize));
+            execute!(stderr(), cursor::MoveUp(room)).ok()?;
+            cursor::position().ok().map(|(_, row)| row)
+        });
+        Screen { mode, row }
+    }
+
+    /// 後始末をせずに終わったエージェントの代わりに、画面の切り替えや入力の設定を戻す。
+    pub fn reset_modes() {
+        let _ = execute!(
+            stderr(),
+            event::PopKeyboardEnhancementFlags,
+            event::DisableBracketedPaste,
+            event::DisableFocusChange,
+            event::DisableMouseCapture,
+            terminal::LeaveAlternateScreen
+        );
+    }
+
+    /// 端末の設定を戻す。`tidy` なら、エージェントが最後に残した数行の案内を消す。
+    pub fn restore(self, tidy: bool) {
+        if let Some(mode) = self.mode {
+            let _ = tcsetattr(stdin(), SetArg::TCSAFLUSH, &mode);
+        }
+        show_cursor();
+        if !tidy {
+            return;
+        }
+        if let (Some(before), Ok((_, now))) = (self.row, cursor::position())
+            && (before..=before + Self::NOTICE).contains(&now)
+        {
+            let clear = terminal::Clear(terminal::ClearType::FromCursorDown);
+            let _ = execute!(stderr(), cursor::MoveTo(0, before), clear);
+        }
+    }
 }
 
 pub fn show_cursor() {

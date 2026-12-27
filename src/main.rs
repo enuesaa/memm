@@ -41,12 +41,12 @@ enum Cmd {
         #[command(subcommand)]
         command: action::ActionCmd,
     },
-    /// Show or change settings
+    /// Open the settings screen, or use a subcommand
     Config {
         #[command(subcommand)]
-        command: config::ConfigCmd,
+        command: Option<config::ConfigCmd>,
     },
-    /// `:<action>` runs an action. `:` lists actions
+    /// `:<action> [note]` runs an action. `:` lists actions
     #[command(external_subcommand)]
     External(Vec<String>),
 }
@@ -94,16 +94,11 @@ fn cmd_new() -> Res {
     let Some(name) = ui::ask_name() else {
         return Ok(0);
     };
-    let Some(dirs) = ui::select_lookup_dirs(&cfg.lookup_roots()) else {
+    let Some(dirs) = ui::select_lookup(&cfg.lookup_roots(), &[]) else {
         return Ok(0);
     };
     let dir = project::create(&name, &dirs)?;
-    ui::done(&format!("created {name}"));
-    ui::detail("path", &project::to_tilde(&dir));
-    launch::open_editor(&cfg, &dir, &name);
-
-    ui::step("hearing");
-    ui::guide("Speak to the agent. Exit it once the instruction is written to README.md");
+    ui::done(&format!("created {}", project::to_tilde(&dir)));
     launch::hear(&cfg, &dir, &name)?;
     if project::body_line(&name).is_none() {
         ui::warn("No instruction in README.md");
@@ -111,13 +106,9 @@ fn cmd_new() -> Res {
             return Ok(0);
         };
         project::append_body(&name, &first)?;
-        if project::body_line(&name).is_none() {
-            ui::warn("No instruction. The agent is not started");
-            return Ok(0);
-        }
     }
-    ui::step("starting agent");
-    launch::start(&cfg, &dir, &name, None)
+    launch::open_editor(&cfg, &dir, &name);
+    launch::converse(&cfg, &dir, &name, launch::Talk::Discuss)
 }
 
 fn cmd_resume(name: Option<String>) -> Res {
@@ -138,15 +129,13 @@ fn resume_project(name: &str) -> Res {
     }
     let dir = project::dir(name);
     let cfg = config::Config::load()?;
-    if let Err(e) = project::refresh_frontmatter(name) {
-        ui::warn(&e);
-    }
     ui::step(&format!("resuming {name}"));
-    for d in project::meta(name).dirs.unwrap_or_default() {
-        ui::detail("lookupDir", &d.path);
+    match project::lookup(name) {
+        Ok(dirs) => dirs.iter().for_each(|d| ui::detail("lookup", d)),
+        Err(e) => ui::warn(&e),
     }
-    launch::open_editor(&cfg, &dir, name);
-    launch::resume(&cfg, &dir, name)
+    launch::prepare(&cfg, &dir, name);
+    launch::converse(&cfg, &dir, name, launch::Talk::Resume { note: None })
 }
 
 fn cmd_prune() -> Res {
@@ -163,7 +152,8 @@ fn cmd_prune() -> Res {
     }
     let mut code = 0;
     for name in &names {
-        match project::remove(name) {
+        let forget = || db::Db::open()?.forget_project(name);
+        match project::remove(name).and_then(|()| forget()) {
             Ok(()) => ui::info(&format!("removed {name}")),
             Err(e) => {
                 ui::warn(&e);

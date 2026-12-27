@@ -59,14 +59,28 @@ pub fn pick(items: &[Item], with_create: bool) -> Option<Picked> {
     ))
 }
 
-/// 複数選ばせる。`label` があれば左に出し、一覧は値の桁から始める。
+/// 1つ選ばせる。カーソルは `cursor` 番目から始める。
+/// `head` が0でなければ、`head` 件目までと残りの間に空行を入れる。
+pub fn pick_one(items: &[Item], cursor: usize, head: usize) -> Option<usize> {
+    let mode = Mode::One { with_create: false };
+    let mut st = State::new(items, mode, page_for(items));
+    (st.cursor, st.head) = (cursor, head);
+    match term::run(st)? {
+        Picked::Item(i) => Some(i),
+        _ => None,
+    }
+}
+
+/// 複数選ばせる。`label` があれば左に出し、一覧は値の桁から始める。`checked` は初めから選んでおく。
 pub fn pick_many(
     items: &[Item],
     label: Option<&str>,
+    checked: &[usize],
     enter_takes_cursor: bool,
 ) -> Option<Vec<usize>> {
     let mut st = State::new(items, Mode::Many { enter_takes_cursor }, page_for(items));
     st.label = label.map(String::from);
+    st.checked = checked.iter().copied().collect();
     match term::run(st)? {
         Picked::Many(v) => Some(v),
         _ => None,
@@ -89,6 +103,8 @@ struct State<'a> {
     /// 項目の表示を始める位置
     offset: usize,
     checked: BTreeSet<usize>,
+    /// この件数の後に空行を入れる。0 なら入れない
+    head: usize,
 }
 
 /// 列の幅。0 の列は出さない。
@@ -117,6 +133,7 @@ impl<'a> State<'a> {
             cursor: 0,
             offset: 0,
             checked: BTreeSet::new(),
+            head: 0,
         }
     }
 
@@ -176,6 +193,11 @@ impl<'a> State<'a> {
         let visible = self.cursor.min(n_filtered.saturating_sub(1));
         self.offset
             .clamp((visible + 1).saturating_sub(page), visible)
+    }
+
+    fn filter(&mut self, text: &str) {
+        self.query.push_str(&plain(text));
+        self.reset();
     }
 
     fn reset(&mut self) {
@@ -257,7 +279,7 @@ impl Prompt for State<'_> {
 
     fn height(&self) -> usize {
         let (status, query) = (1, 1);
-        self.page + status + usize::from(self.with_create()) + query
+        self.page + usize::from(self.head > 0) + status + usize::from(self.with_create()) + query
     }
 
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> Option<Option<Picked>> {
@@ -287,15 +309,14 @@ impl Prompt for State<'_> {
                 self.query.pop();
                 self.reset();
             }
-            KeyCode::Char(c) if !ctrl => self.on_paste(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Char(c) if !ctrl => self.filter(c.encode_utf8(&mut [0; 4])),
             _ => {}
         }
         None
     }
 
     fn on_paste(&mut self, text: &str) {
-        self.query.push_str(&plain(text));
-        self.reset();
+        self.filter(text.trim_end());
     }
 
     fn lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
@@ -303,7 +324,10 @@ impl Prompt for State<'_> {
         let cols = self.columns((width as usize).saturating_sub(indent));
         let filtered = self.filtered();
         // 一覧を開いたまま端末を低くされても、カーソルの行を見せる
-        let others = 1 + usize::from(self.with_create()) + usize::from(!self.query.is_empty());
+        let others = 1
+            + usize::from(self.head > 0)
+            + usize::from(self.with_create())
+            + usize::from(!self.query.is_empty());
         let page = self
             .page
             .min((height as usize).saturating_sub(others))
@@ -317,6 +341,12 @@ impl Prompt for State<'_> {
             .take(page)
             .map(|(pos, &i)| self.row(i, pos == self.cursor, &cols))
             .collect();
+        let shown = &filtered[offset.min(filtered.len())..];
+        let head = shown[..out.len()].iter().filter(|&&i| i < self.head);
+        let head = head.count();
+        if head > 0 && head < out.len() {
+            out.insert(head, Line::default());
+        }
         out.push(self.status(filtered.len(), filtered.len().saturating_sub(offset + page)));
         if self.with_create() {
             out.push(Line::from(vec![
@@ -426,9 +456,9 @@ mod tests {
         })
         .collect();
         let mut st = State::new(&it, MANY, 10);
-        st.label = Some("lookupDirs".into());
+        st.label = Some("lookup".into());
         let lines = draw(&st, 60);
-        assert_eq!(lines[0].to_string(), "  lookupDirs   ❯ ◯ ~/repos/a");
+        assert_eq!(lines[0].to_string(), "  lookup       ❯ ◯ ~/repos/a");
         assert!(
             lines[1]
                 .to_string()
@@ -548,6 +578,24 @@ mod tests {
         key(&mut st, KeyCode::Up);
         assert_eq!(st.current(), Some(Picked::Item(2)));
         assert_eq!(key(&mut st, KeyCode::Enter), Some(Some(Picked::Item(2))));
+    }
+
+    #[test]
+    fn blank_line_separates_the_groups() {
+        let it = items();
+        let mut st = State::new(&it, ONE, 3);
+        st.head = 1;
+        let blank = |st: &State| {
+            let lines = draw(st, 60);
+            assert!(lines.len() <= st.height());
+            (0..lines.len() - 1).find(|&i| lines[i].to_string().is_empty())
+        };
+        assert_eq!(blank(&st), Some(1));
+        key(&mut st, KeyCode::Down);
+        assert!(draw(&st, 60)[2].to_string().starts_with("❯ beta"));
+        // 片方だけになったら、空行は入れない
+        key(&mut st, KeyCode::Char('m'));
+        assert_eq!(blank(&st), None);
     }
 
     #[test]

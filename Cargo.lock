@@ -549,6 +549,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "dirs",
+ "nix",
  "pulldown-cmark",
  "ratatui",
  "rusqlite",

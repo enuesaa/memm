@@ -18,41 +18,40 @@ body {
   font: 16px/1.85 -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
 }
 
-/* ファイルの切り替え。上の中央に浮かせ、どこを読んでいても届くようにする */
+/* README を一番上に大きく置く。本文は常に画面の中央で、frontmatter はその右 */
+header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 720px) minmax(0, 1fr);
+  padding: 72px 0 56px;
+}
+header article { grid-column: 2; padding: 0 24px; font-size: 18px; }
+header article h1 { font-size: 40px; line-height: 1.3; }
+header aside { grid-column: 3; min-width: 0; max-width: 320px; padding: 8px 16px 0 0; }
+
+/* 残りのファイル。README を読み終えても、タブは上の端に残る */
 nav {
-  position: fixed;
-  top: 20px;
-  left: 50%;
-  transform: translateX(-50%);
+  position: sticky;
+  top: 0;
   z-index: 1;
   display: flex;
-  gap: 4px;
-  box-sizing: border-box;
-  max-width: calc(100vw - 32px);
   overflow-x: auto;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
+  border-block: 1px solid var(--line);
   background: var(--bg-nav);
-  box-shadow: 0 8px 28px rgb(0 0 0 / .4);
   white-space: nowrap;
   font-size: 14px;
-  line-height: 1.5;
 }
-nav a { padding: 7px 16px; border-radius: 999px; color: var(--muted); text-decoration: none; }
+nav::before, nav::after { content: ""; margin: auto; }
+nav a { padding: 12px 20px; border-bottom: 2px solid transparent; color: var(--muted); text-decoration: none; }
 nav a:hover { color: var(--strong); }
-nav a.cur { background: var(--line); color: var(--strong); }
+nav a:focus-visible { outline-offset: -2px; }
+nav a[aria-current] { border-bottom-color: var(--link); color: var(--strong); }
 
-/* 本文は常に画面の中央。1行は全角で48字まで */
-main {
-  box-sizing: border-box;
-  max-width: 816px;
-  margin: 0 auto;
-  padding: 120px 24px 96px;
-  overflow-wrap: break-word;
-  text-wrap: pretty;
-}
-main > :first-child { margin-top: 0; }
+/* 1行は全角で42字まで */
+main section { box-sizing: border-box; max-width: 720px; min-height: 100vh; margin: 0 auto; padding: 48px 24px 96px; scroll-margin-top: 48px; }
+main section[hidden] { display: none; }
+
+article, section { overflow-wrap: break-word; text-wrap: pretty; }
+:is(article, section) > :first-child { margin-top: 0; }
 
 h1, h2, h3, h4, h5, h6 { margin: 32px 0 12px; color: var(--strong); font-size: 16px; line-height: 1.45; }
 h1 { margin: 40px 0 24px; font-size: 26px; }
@@ -70,9 +69,10 @@ ul, ol { padding-left: 1.5em; }
 li > :is(ul, ol) { margin: 8px 0 0; }
 li + li { margin-top: 8px; }
 li::marker { color: var(--muted); }
+li:has(> input, > p > input) { list-style: none; }
 
 code, pre { font-family: ui-monospace, Menlo, monospace; }
-code { padding: 2px 6px; border-radius: 5px; background: var(--bg-box); font-size: 14px; }
+code { padding: 2px 6px; border-radius: 5px; background: var(--bg-box); font-size: .875em; }
 pre { overflow-x: auto; padding: 16px; border-radius: 8px; background: var(--bg-box); line-height: 1.6; }
 pre code { padding: 0; background: none; }
 
@@ -81,6 +81,48 @@ table { display: block; width: max-content; max-width: 100%; overflow-x: auto; b
 th, td { padding: 6px 14px; border: 1px solid var(--line); }
 th { background: var(--bg-box); color: var(--strong); }
 
-/* frontmatter は本文より目立たせない */
-pre.fm { padding: 12px 16px; border: 1px solid var(--line); background: none; opacity: .7; }
-pre.fm code { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* frontmatter は本文より目立たせない。長い行は折り返さず、横に送る */
+pre.fm { margin: 0 0 20px; padding: 10px 14px; border: 1px solid var(--line); background: none; line-height: 1.7; opacity: .6; }
+pre.fm:hover { opacity: 1; }
+pre.fm code { font-size: 12px; }
+
+button { border: 1px solid var(--line); background: var(--bg-nav); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
+button:hover { background: var(--line); }
+
+/* action の一覧。右下の隅のボタンで開く */
+button.corner {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  font-size: 18px;
+}
+#actions {
+  inset: auto 20px 76px auto;
+  box-sizing: border-box;
+  width: min(480px, calc(100vw - 40px));
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 12px 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-nav);
+  color: var(--text);
+  font-size: 14px;
+}
+#actions > div { position: relative; }
+#actions p { margin: 0; padding: 6px 0; }
+.running { margin: 0 -10px; padding: 0 10px; border-radius: 8px; background: var(--line); }
+#actions .running summary { padding-right: 116px; }
+.stop { position: absolute; top: 5px; right: 10px; padding: 3px 12px; border-color: var(--link); border-radius: 999px; background: var(--link); color: var(--bg-nav); font-size: 12px; font-weight: 600; }
+.stop:hover { background: var(--text); }
+#actions summary { padding: 6px 0; cursor: pointer; }
+#actions pre { margin: 4px 0 12px; padding: 12px 14px; font-size: 12px; white-space: pre-wrap; }
+
+/* 右に置く幅がなければ、README の下に回す */
+@media (max-width: 1240px) {
+  header { padding: 48px 0 32px; }
+  header aside { grid-column: 2; max-width: none; padding: 16px 24px 0; }
+}

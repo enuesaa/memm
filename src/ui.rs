@@ -1,7 +1,9 @@
 //! 利用者とのやりとり。何を聞き、何を見せるか。色は theme、描画は term / picker / input が持つ。
 
+use crate::config::{self, Config};
 use crate::db;
 use crate::editor::Editor;
+use crate::frontmatter;
 use crate::input::{Input, parse_yes_no};
 use crate::picker;
 use crate::project;
@@ -30,6 +32,11 @@ fn heading(mark: Color, msg: &str) {
 /// これから始まる手順の見出し。
 pub fn step(msg: &str) {
     heading(PROGRESS, msg);
+}
+
+/// 空行。
+pub fn gap() {
+    emit(Line::default());
 }
 
 /// 済んだことの見出し。
@@ -131,10 +138,7 @@ pub fn select(with_create: bool) -> Option<Choice> {
             guide(&projects[i]);
             Some(Choice::Project(projects[i].clone()))
         }
-        picker::Picked::Create => {
-            guide("create new");
-            Some(Choice::Create)
-        }
+        picker::Picked::Create => Some(Choice::Create),
         picker::Picked::Many(_) => None,
     }
 }
@@ -146,29 +150,30 @@ pub fn select_many() -> Option<Vec<String>> {
         warn("No projects");
         return None;
     }
-    let picked = picker::pick_many(&to_items(&projects), None, true)?;
+    let picked = picker::pick_many(&to_items(&projects), None, &[], true)?;
     let names: Vec<String> = picked.into_iter().map(|i| projects[i].clone()).collect();
     guide(&names.join(", "));
     Some(names)
 }
 
-/// lookupDirs を複数選択させる。候補がなければ空で返す。None はキャンセル。
-pub fn select_lookup_dirs(roots: &[String]) -> Option<Vec<String>> {
+/// lookup を複数選択させる。今の値はチェックした状態で出し、候補になくても残せる。
+/// 選べるものがなければ空で返す。None はキャンセル。
+pub fn select_lookup(roots: &[String], current: &[String]) -> Option<Vec<String>> {
+    let mut choices = current.to_vec();
     let candidates = project::lookup_candidates(roots);
-    if candidates.is_empty() {
-        if roots.is_empty() {
-            info("Set candidates with `memm config set lookup.roots \"~/repos\"`");
-        }
+    choices.extend(candidates.into_iter().filter(|c| !current.contains(c)));
+    if choices.is_empty() {
         return Some(vec![]);
     }
-    let items: Vec<picker::Item> = candidates
+    let items: Vec<picker::Item> = choices
         .iter()
         .map(|c| picker::Item::new(c, "", ""))
         .collect();
-    let picked = picker::pick_many(&items, Some("lookupDirs"), false)?;
-    let dirs: Vec<String> = picked.into_iter().map(|i| candidates[i].clone()).collect();
+    let checked: Vec<usize> = (0..current.len()).collect();
+    let picked = picker::pick_many(&items, Some("lookup"), &checked, false)?;
+    let dirs: Vec<String> = picked.into_iter().map(|i| choices[i].clone()).collect();
     answered(
-        "lookupDirs",
+        "lookup",
         (!dirs.is_empty()).then(|| dirs.join(", ")).as_deref(),
         "none",
     );
@@ -219,10 +224,64 @@ pub fn select_action(actions: &[db::Action]) -> Option<usize> {
         .iter()
         .map(|a| picker::Item::new(&a.name, "", &a.description))
         .collect();
-    match picker::pick(&items, false)? {
-        picker::Picked::Item(i) => Some(i),
-        _ => None,
-    }
+    picker::pick_one(&items, 0, 0)
+}
+
+pub enum Next {
+    Action(db::Action),
+    Resume,
+    Lookup,
+}
+
+/// ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
+pub fn select_next(mut actions: Vec<db::Action>) -> Option<Next> {
+    const HEAD: [(&str, &str); 2] = [
+        ("resume", "さっきの会話に戻る"),
+        ("lookup", "見に行くディレクトリを選び直す"),
+    ];
+    let mut items: Vec<picker::Item> = HEAD
+        .iter()
+        .map(|(name, body)| picker::Item::new(name, "", body))
+        .collect();
+    items.extend(
+        actions
+            .iter()
+            .map(|a| picker::Item::new(&format!(":{}", a.name), "", &a.description)),
+    );
+    gap();
+    Some(match picker::pick_one(&items, 0, HEAD.len())? {
+        0 => Next::Resume,
+        1 => Next::Lookup,
+        i => Next::Action(actions.swap_remove(i - HEAD.len())),
+    })
+}
+
+/// 設定の一覧から、変えるものを選ばせる。
+pub fn select_setting(cfg: &Config, cursor: usize) -> Option<usize> {
+    let items: Vec<picker::Item> = cfg
+        .entries()
+        .map(|(key, value, is_default)| {
+            let value = if value.is_empty() { "-" } else { value };
+            picker::Item::new(key, if is_default { "default" } else { "" }, value)
+        })
+        .collect();
+    picker::pick_one(&items, cursor, 0)
+}
+
+pub fn select_agent(names: &[String], current: &str) -> Option<String> {
+    let items: Vec<picker::Item> = names.iter().map(|n| picker::Item::new(n, "", "")).collect();
+    let cursor = names.iter().position(|n| n == current).unwrap_or(0);
+    picker::pick_one(&items, cursor, 0).map(|i| names[i].clone())
+}
+
+/// 設定の値を直させる。空は、既定値に戻すこと。
+pub fn ask_setting(key: &str, current: &str) -> Option<String> {
+    let checked = key.to_string();
+    let input = Input::new(key, "empty to reset to default", move |v| match v.trim() {
+        "" => Ok(()),
+        v => config::validate_value(&checked, v),
+    });
+    term::run(input.with_value(current)).map(|v| v.trim().to_string())
 }
 
 pub fn ask_name() -> Option<String> {
@@ -236,12 +295,15 @@ pub fn ask_name() -> Option<String> {
     ask("name", input)
 }
 
-/// 最初の指示を聞く。空でもよい。None はキャンセル。
+/// 最初の指示を聞く。見出しだけのものは、指示がないとみなす。None はキャンセル。
 pub fn ask_first_prompt() -> Option<String> {
-    ask(
-        "instruction",
-        Input::new("instruction", "empty to skip", |_| Ok(())),
-    )
+    let input = Input::new("instruction", "what to discuss", |s| {
+        let found = frontmatter::first_body_line(s);
+        found
+            .map(|_| ())
+            .ok_or_else(|| "Write an instruction".to_string())
+    });
+    ask("instruction", input)
 }
 
 /// 確認する。空の Enter とキャンセルは No。
