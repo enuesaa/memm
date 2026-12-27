@@ -21,6 +21,10 @@ impl Db {
                 name        TEXT PRIMARY KEY,
                 description TEXT NOT NULL DEFAULT '',
                 prompt      TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS config (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );",
         )
         .map_err(|e| e.to_string())?;
@@ -69,6 +73,35 @@ impl Db {
                 params![name, description, prompt],
             )
             .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_config(&self) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM config ORDER BY key")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn set_config(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO config (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = ?2",
+                params![key, value],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn unset_config(&self, key: &str) -> Result<bool, String> {
+        self.conn
+            .execute("DELETE FROM config WHERE key = ?1", params![key])
+            .map(|n| n > 0)
             .map_err(|e| e.to_string())
     }
 

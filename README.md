@@ -77,6 +77,8 @@ memm config unset agents.kiro.new      # 既定値に戻す
 - 新しい名前のエージェントも、`agents.<name>.new` と `agents.<name>.resume` を `set` すれば追加できる。
 - 存在しないキーの `set` は、キーの一覧を示してエラーにする。
 - DB なので手では編集できない。確認は `memm config ls` で行う。
+- 起動するときは、使う方のコマンドだけを要求する。`new` だけを設定したエージェントでも、`memm new` は動く。`memm resume` は `resume` が未設定ならエラーにする。
+- 以前の `~/.config/memm/config.toml` は読まない。ファイルが残っていると、使われない旨の警告を出す。
 
 - `memm new`: 最初の指示(`prompt`)を受け取り、README の本文(見出しの下)に書く。`new` で起動し、初期プロンプトは「README.md を読んで従って」に最初の指示を続けたもの。指示は空でもよく、空なら本文には何も足さない。
 - `memm resume`: 起動前に README の frontmatter の `files` と `forAgents` を、`memm` が持つ最新の内容で上書きする。それ以外のキー(`lookupDirs` など)、本文、コメントには触れない。内容が変わらないときは書き込まない。そのあと `resume` で起動する。会話はプロジェクトのディレクトリ単位で分かれるので、`memm` 側でセッションを探す必要はない。過去の会話がなければ `new` にフォールバックする。

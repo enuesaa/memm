@@ -35,9 +35,26 @@ enum Cmd {
         #[command(subcommand)]
         command: ActionCmd,
     },
+    /// Show or change settings
+    Config {
+        #[command(subcommand)]
+        command: ConfigCmd,
+    },
     /// `:<action>` runs an action. `:` lists actions
     #[command(external_subcommand)]
     External(Vec<String>),
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// List all settings
+    Ls,
+    /// Show a setting
+    Get { key: String },
+    /// Change a setting
+    Set { key: String, value: String },
+    /// Reset a setting to its default
+    Unset { key: String },
 }
 
 #[derive(Subcommand)]
@@ -65,6 +82,7 @@ fn main() {
         Some(Cmd::Ls) => cmd_ls(),
         Some(Cmd::Rm { name }) => cmd_rm(&name),
         Some(Cmd::Action { command }) => cmd_action(command),
+        Some(Cmd::Config { command }) => cmd_config(command),
         Some(Cmd::External(args)) => cmd_external(&args),
     };
     match result {
@@ -109,7 +127,7 @@ fn cmd_new(name: Option<String>, prompt: Option<String>) -> Res {
     let first = (!first.is_empty()).then_some(first);
     let dir = project::create(&name, first)?;
     eprintln!("Project: {}", dir.display());
-    let cfg = config::load()?;
+    let cfg = config::Config::load()?;
     launch::open_editor(&cfg, &dir, &name);
     launch::start(&cfg, &dir, &name, first)
 }
@@ -131,7 +149,7 @@ fn resume_project(name: &str) -> Res {
         return Err(format!("Project '{name}' does not exist"));
     }
     let dir = project::dir(name);
-    let cfg = config::load()?;
+    let cfg = config::Config::load()?;
     if let Err(e) = project::refresh_frontmatter(name) {
         eprintln!("warning: {e}");
     }
@@ -207,7 +225,7 @@ fn cmd_external(args: &[String]) -> Res {
             _ => return Ok(0),
         },
     };
-    let cfg = config::load()?;
+    let cfg = config::Config::load()?;
     launch::start(&cfg, &project::dir(&project), &project, Some(&action.prompt))
 }
 
@@ -262,6 +280,53 @@ fn cmd_action(cmd: ActionCmd) -> Res {
                 println!("Removed '{name}'");
             } else {
                 return Err(format!("Action '{name}' not found"));
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_config(cmd: ConfigCmd) -> Res {
+    match cmd {
+        ConfigCmd::Ls => {
+            let cfg = config::Config::load()?;
+            for (k, v, is_default) in cfg.entries() {
+                let tag = if is_default { "  (default)" } else { "" };
+                println!("{k} = {v}{tag}");
+            }
+        }
+        ConfigCmd::Get { key } => {
+            config::validate_key(&key)?;
+            let cfg = config::Config::load()?;
+            match cfg.get(&key) {
+                Some((v, _)) => println!("{v}"),
+                None => return Err(format!("'{key}' is not set")),
+            }
+        }
+        ConfigCmd::Set { key, value } => {
+            config::validate_key(&key)?;
+            if value.trim().is_empty() {
+                return Err("Value is empty. Use `memm config unset` to reset".to_string());
+            }
+            let db = db::Db::open()?;
+            db.set_config(&key, value.trim())?;
+            if key == "agent" {
+                let cfg = config::Config::load()?;
+                for field in ["new", "resume"] {
+                    if let Err(e) = cfg.agent_cmd(field) {
+                        eprintln!("warning: {e}");
+                    }
+                }
+            }
+            println!("{key} = {}", value.trim());
+        }
+        ConfigCmd::Unset { key } => {
+            config::validate_key(&key)?;
+            let db = db::Db::open()?;
+            if db.unset_config(&key)? {
+                println!("Reset '{key}' to default");
+            } else {
+                println!("'{key}' is already default");
             }
         }
     }
