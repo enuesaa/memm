@@ -1,4 +1,5 @@
 use crate::project;
+use crate::voice;
 use std::time::SystemTime;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -100,13 +101,53 @@ pub fn ask_name() -> Option<String> {
 }
 
 /// 最初の指示を聞く。空でもよい。None はキャンセル。
+/// 音声モデルがあれば、音声で入力する選択肢を出す。
 pub fn ask_first_prompt() -> Option<String> {
+    if voice::model_installed() {
+        let choice = dialoguer::Select::new()
+            .with_prompt("First instruction")
+            .items(&["音声で入力", "キーボードで入力", "指示なし"])
+            .default(0)
+            .interact_opt();
+        let _ = console::Term::stderr().show_cursor();
+        match choice.ok().flatten()? {
+            0 => match voice_prompt() {
+                Ok(text) => return edit_text(&text),
+                Err(e) => eprintln!("{e}\nキーボードで入力します"),
+            },
+            2 => return Some(String::new()),
+            _ => {}
+        }
+    }
+    edit_text("")
+}
+
+/// 入力欄を出す(`initial` があれば最初から入れておき、直せる)。空でもよい。
+fn edit_text(initial: &str) -> Option<String> {
     let result = dialoguer::Input::<String>::new()
         .with_prompt("First instruction (empty to skip)")
+        .with_initial_text(initial)
         .allow_empty(true)
         .interact_text();
     let _ = console::Term::stderr().show_cursor();
     result.ok()
+}
+
+/// 録音して、Enter で止めて、文字にする。
+fn voice_prompt() -> Result<String, String> {
+    // モデルの読み込みは時間がかかるので、話している間に裏で進める
+    let loader = std::thread::spawn(voice::load_model);
+    let recorder = voice::start_recording()?;
+    eprintln!("🎙  録音中... 話し終わったら Enter");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    let samples = recorder.stop();
+    if !voice::has_voice(&samples) {
+        return Err("音声が入っていません(マイクの許可を確認してください)".to_string());
+    }
+    eprintln!("文字起こし中...");
+    let ctx = loader.join().map_err(|_| "モデルの読み込みに失敗しました".to_string())??;
+    voice::transcribe(&ctx, &samples)
 }
 
 #[cfg(test)]

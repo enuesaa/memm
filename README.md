@@ -34,6 +34,8 @@ Claude Code / Codex / kiro-cli など、コーディングエージェントを�
 | `memm action edit <name>` | action を編集 |
 | `memm action ls` | action の一覧 |
 | `memm action rm <name>` | action を削除 |
+| `memm model pull` | 音声認識のモデル(large-v3-turbo、約1.6GB)を取得する |
+| `memm model rm` | モデルを削除する |
 | `memm config ls` | 設定の一覧(既定値との区別も表示) |
 | `memm config get <key>` | 設定の値を表示 |
 | `memm config set <key> <value>` | 設定を変更 |
@@ -86,6 +88,29 @@ memm config unset agents.kiro.new      # 既定値に戻す
 
 再開時は、登録済みの `lookupDirs` を表示し、`+ add dir...` で追加できるダイアログを出す。
 `lookupDirs` は絞り込まない。書かれているものはすべて見に行く対象。
+
+## 音声入力
+
+`memm new` の最初の指示を、音声で入力できる。音声認識は whisper.cpp を `memm` に埋め込んで使う(`whisper-rs`)。録音は `cpal`。外部のコマンドや、ネットワークへの音声の送信はない。
+
+```
+First instruction
+> 音声で入力
+  キーボードで入力
+  指示なし
+🎙  録音中... 話し終わったら Enter
+文字起こし中...
+First instruction (empty to skip): 認証基盤の移行を設計してください。   ← 直せる
+```
+
+- モデルは1つだけ(`ggml-large-v3-turbo.bin`、言語は日本語)。`memm model pull` で取得する。モデルがなければ、音声の選択肢は出ず、キーボードの入力だけになる。
+- 録音は 16kHz モノラルに変換して渡す。録音を始めると同時に、裏でモデルを読み込む(話している間に読み込みが終わる)。
+- 無音、または短すぎる録音は、幻覚を避けるために文字起こしせず、キーボード入力に戻す。
+- 文字起こしの結果は、そのまま確定せず、入力欄に入れて直せるようにする。
+- 初回はマイクの許可を、使っているターミナルアプリに求められる。
+- モデルの置き場は `~/.config/memm/models/`(仮置き)。
+- ビルドには cmake と Xcode CLT が要る。macOS は Metal を使う。
+- 話しながら文字が出るリアルタイム認識は、今はやらない。
 
 ## action
 
