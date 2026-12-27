@@ -2,8 +2,6 @@ use crate::project;
 use std::time::SystemTime;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const SUMMARY_WIDTH: usize = 20; // 全角10文字
-
 pub enum Choice {
     Project(String),
     Create,
@@ -48,11 +46,19 @@ fn pad(s: &str, width: usize) -> String {
     format!("{s}{}", " ".repeat(width.saturating_sub(w)))
 }
 
-fn row(name: &str, name_w: usize, time_w: usize) -> String {
+/// 一覧の1行。本文は端末の幅に収めて、あふれたら … にする。
+fn row(name: &str, name_w: usize, time_w: usize, body_w: usize) -> String {
     let time = pad(&relative_time(project::last_used(name)), time_w);
-    let summary = project::meta(name).summary.unwrap_or_default();
-    let summary = truncate_width(summary.trim(), SUMMARY_WIDTH);
-    format!("{}  {}  {}", pad(name, name_w), time, summary)
+    let body = project::body_line(name).unwrap_or_default();
+    let body = truncate_width(&body, body_w);
+    format!("{}  {}  {}", pad(name, name_w), time, body)
+}
+
+/// 本文に使える表示幅。選択マーク(2)と余白を引く。
+fn body_width(name_w: usize, time_w: usize) -> usize {
+    let (_, cols) = console::Term::stderr().size();
+    let used = name_w + time_w + 4 + 2 + 1;
+    (cols as usize).saturating_sub(used).max(10)
 }
 
 /// プロジェクトを選ばせる。`with_create` なら一番下に create new を出す。
@@ -64,7 +70,8 @@ pub fn select(with_create: bool) -> Option<Choice> {
     }
     let name_w = projects.iter().map(|n| n.width()).max().unwrap_or(0);
     let time_w = 10;
-    let mut items: Vec<String> = projects.iter().map(|n| row(n, name_w, time_w)).collect();
+    let body_w = body_width(name_w, time_w);
+    let mut items: Vec<String> = projects.iter().map(|n| row(n, name_w, time_w, body_w)).collect();
     if with_create {
         items.push("+ create new".to_string());
     }

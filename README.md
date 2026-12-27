@@ -41,7 +41,7 @@ Claude Code / Codex / kiro-cli など、コーディングエージェントを�
 | `memm doc` | frontmatter のスキーマを表示(優先度低) |
 | `memm check` | frontmatter を検証(優先度低) |
 
-一覧の1行は「名前 / 最終利用時刻 / summary」。summary は表示幅で切り詰める(10文字目安)。
+一覧の1行は「名前 / 最終利用時刻 / 本文」。本文は README の本文のうち、見出しを除いた最初の空でない行(`memm new` の最初の指示が入る場所)。端末の幅に収め、あふれたら `…` で省略する。
 
 ## 起動の流れ
 
@@ -78,8 +78,8 @@ memm config unset agents.kiro.new      # 既定値に戻す
 - 存在しないキーの `set` は、キーの一覧を示してエラーにする。
 - DB なので手では編集できない。確認は `memm config ls` で行う。
 
-- `memm new`: 最初の指示(`prompt`)を受け取り、README の本文(見出しの下)に書く。`new` で起動し、初期プロンプトは「README.md を読んで従って」に最初の指示を続けたもの。指示は空でもよく、空なら本文には何も足さない。frontmatter の `summary` には入れない。
-- `memm resume`: 起動前に README の frontmatter の `files` と `forAgents` を、`memm` が持つ最新の内容で上書きする。`summary`、`lookupDirs`、本文、コメントには触れない。内容が変わらないときは書き込まない。そのあと `resume` で起動する。会話はプロジェクトのディレクトリ単位で分かれるので、`memm` 側でセッションを探す必要はない。過去の会話がなければ `new` にフォールバックする。
+- `memm new`: 最初の指示(`prompt`)を受け取り、README の本文(見出しの下)に書く。`new` で起動し、初期プロンプトは「README.md を読んで従って」に最初の指示を続けたもの。指示は空でもよく、空なら本文には何も足さない。
+- `memm resume`: 起動前に README の frontmatter の `files` と `forAgents` を、`memm` が持つ最新の内容で上書きする。それ以外のキー(`lookupDirs` など)、本文、コメントには触れない。内容が変わらないときは書き込まない。そのあと `resume` で起動する。会話はプロジェクトのディレクトリ単位で分かれるので、`memm` 側でセッションを探す必要はない。過去の会話がなければ `new` にフォールバックする。
 - エージェントは常にプロジェクトのルート(`~/.memm/<name>`)で起動する。
 
 再開時は、登録済みの `lookupDirs` を表示し、`+ add dir...` で追加できるダイアログを出す。
@@ -104,7 +104,6 @@ $ memm :review
 
 ```yaml
 ---
-summary: 認証基盤の移行設計        # 任意。10文字目安。エージェントが作業の区切りで更新
 lookupDirs:                        # 任意。見に行くべきディレクトリ
   - path: ~/repos/memm        # 必須。~ から始める
     note: CLI 本体                 # 任意
@@ -112,7 +111,7 @@ files:                             # 任意。各ファイルが誰のための�
   README.md: 人間用
   RESULTS.md: agent用。結論と成果物
   NOTES.md: agent用。経緯と調査
-forAgents: lookupDirs を見に行き、作業の区切りで summary を10文字程度で更新する。   # 任意。エージェントへの指示を1行の文章で
+forAgents: lookupDirs を見に行く。   # 任意。エージェントへの指示を1行の文章で
 ---
 ```
 

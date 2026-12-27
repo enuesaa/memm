@@ -9,11 +9,11 @@ const MANAGED: &str = "files:
   README.md: 人間用
   RESULTS.md: agent用。結論と成果物
   NOTES.md: agent用。経緯と調査
-forAgents: lookupDirs を見に行き、作業の区切りで summary を10文字程度で更新する。
+forAgents: lookupDirs を見に行く。
 ";
 
 fn readme_template(name: &str, first: Option<&str>) -> String {
-    let mut s = format!("---\nsummary:\nlookupDirs: []\n{MANAGED}---\n\n# {name}\n");
+    let mut s = format!("---\nlookupDirs: []\n{MANAGED}---\n\n# {name}\n");
     if let Some(f) = first.map(str::trim).filter(|f| !f.is_empty()) {
         s.push_str(&format!("\n{f}\n"));
     }
@@ -97,7 +97,6 @@ pub fn list() -> Vec<String> {
 
 #[derive(Deserialize, Default, Debug)]
 pub struct Meta {
-    pub summary: Option<String>,
     #[serde(rename = "lookupDirs")]
     pub dirs: Option<Vec<DirEntry>>,
     #[allow(dead_code)] // ファイルごとの用途(人間用 / agent用)。memm は読み取らない
@@ -118,6 +117,36 @@ fn frontmatter(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("---\n")?;
     let end = rest.find("\n---")?;
     Some(&rest[..end])
+}
+
+/// frontmatter を除いた本文を返す。frontmatter がなければ全体。
+fn body(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return text;
+    };
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_end() == "---" {
+            return &rest[offset..];
+        }
+    }
+    text
+}
+
+/// 本文の最初の、空でも見出しでもない行。
+fn first_body_line(text: &str) -> Option<String> {
+    body(text)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+}
+
+/// 一覧に出す、README 本文の最初の1行。
+pub fn body_line(name: &str) -> Option<String> {
+    let text = fs::read_to_string(dir(name).join("README.md")).ok()?;
+    first_body_line(&text)
 }
 
 pub fn meta(name: &str) -> Meta {
@@ -228,10 +257,9 @@ mod tests {
 
     #[test]
     fn frontmatter_parse() {
-        let text = "---\nsummary: テスト\nlookupDirs:\n  - path: ~/a\n    note: n\nunknown: 1\n---\n\n# x\n";
+        let text = "---\nlookupDirs:\n  - path: ~/a\n    note: n\nunknown: 1\n---\n\n# x\n";
         let fm = frontmatter(text).unwrap();
         let m: Meta = serde_yaml::from_str(fm).unwrap();
-        assert_eq!(m.summary.as_deref(), Some("テスト"));
         assert_eq!(m.dirs.unwrap()[0].path, "~/a");
     }
 
@@ -239,7 +267,6 @@ mod tests {
     fn template_frontmatter_is_valid() {
         let text = readme_template("x", None);
         let m: Meta = serde_yaml::from_str(frontmatter(&text).unwrap()).unwrap();
-        assert!(m.summary.is_none());
         assert!(m.dirs.unwrap().is_empty());
         assert!(m.for_agents.unwrap().contains("lookupDirs"));
         assert_eq!(m.files.unwrap()["RESULTS.md"], "agent用。結論と成果物");
@@ -273,8 +300,7 @@ mod tests {
         assert!(readme_template("x", Some("  ")).ends_with("# x\n"));
         assert!(readme_template("x", None).ends_with("# x\n"));
         // frontmatter には入らない
-        let m: Meta = serde_yaml::from_str(frontmatter(&t).unwrap()).unwrap();
-        assert!(m.summary.is_none());
+        assert!(!frontmatter(&t).unwrap().contains("認証基盤"));
     }
 
     #[test]
@@ -289,5 +315,19 @@ mod tests {
     #[test]
     fn refresh_skips_unclosed_frontmatter() {
         assert!(apply_managed("---\nsummary: x\n# no close\n").is_none());
+    }
+
+    #[test]
+    fn body_line_skips_frontmatter_and_headings() {
+        let t = readme_template("x", Some("認証基盤の移行を設計する\n2行目"));
+        assert_eq!(first_body_line(&t).as_deref(), Some("認証基盤の移行を設計する"));
+        // 指示なしなら None(frontmatter の中身は拾わない)
+        assert_eq!(first_body_line(&readme_template("x", None)), None);
+        // frontmatter がない README
+        assert_eq!(first_body_line("# t\n\n本文\n").as_deref(), Some("本文"));
+        // 見出しが先に複数あっても飛ばす
+        assert_eq!(first_body_line("# a\n## b\n\n本文\n").as_deref(), Some("本文"));
+        // 閉じていない frontmatter は全体を本文として扱う
+        assert!(first_body_line("---\nfoo: bar\n").is_some());
     }
 }
