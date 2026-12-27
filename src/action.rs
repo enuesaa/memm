@@ -26,6 +26,20 @@ pub const BUILTIN: [(&str, &str, &str); 2] = [
     ),
 ];
 
+/// 打つときと見せるときの名前。サブコマンドと紛れないように、自分で足したものだけ `:` を付ける。
+pub fn label(name: &str) -> String {
+    match builtin(name) {
+        Some(_) => name.to_string(),
+        None => format!(":{name}"),
+    }
+}
+
+/// `label` の逆。組み込みは `:` があってもよい。
+fn parse_label(word: &str) -> Option<&str> {
+    word.strip_prefix(':')
+        .or_else(|| builtin(word).map(|_| word))
+}
+
 pub fn builtin(name: &str) -> Option<db::Action> {
     let (name, description, prompt) = BUILTIN.into_iter().find(|(n, _, _)| *n == name)?;
     Some(db::Action {
@@ -93,7 +107,7 @@ fn add(db: &db::Db, name: Option<String>, description: Option<String>) -> Result
     };
     db.upsert_action(&name, &description, &prompt)?;
     ui::done(&format!("added {name}"));
-    ui::guide(&format!("Run it with: memm :{name}"));
+    ui::guide(&format!("Run it with: memm {}", label(&name)));
     Ok(())
 }
 
@@ -126,16 +140,17 @@ fn edit(db: &db::Db, name: Option<String>) -> Result<(), String> {
 
 fn print_all(db: &db::Db) -> Res {
     for a in db.list_actions()? {
-        println!("{:<16} {}", a.name, term::plain(&a.description));
+        println!("{:<16} {}", label(&a.name), term::plain(&a.description));
     }
     Ok(0)
 }
 
-/// エージェントの会話の中(`!memm :<name>`)では、起動せずに依頼を出力し、その会話で続けさせる。
-/// `memm :<name> [補足]`。`~/.memm/<name>/` の配下ならそのプロジェクトで、それ以外は選ばせて実行する。
+/// `memm plan [補足]` や `memm :<name> [補足]`。
+/// エージェントの会話の中(`!memm plan`)では、起動せずに依頼を出力し、その会話で続けさせる。
+/// `~/.memm/<name>/` の配下ならそのプロジェクトで、それ以外は選ばせて実行する。
 pub fn run(args: &[String]) -> Res {
     let first = args.first().map(String::as_str).unwrap_or("");
-    let Some(name) = first.strip_prefix(':') else {
+    let Some(name) = parse_label(first) else {
         return Err(format!("unknown command '{first}'"));
     };
     let db = db::Db::open()?;
@@ -171,5 +186,24 @@ pub fn run(args: &[String]) -> Res {
     let dir = project::dir(&project);
     launch::prepare(&cfg, &dir, &project);
     let name = name.to_string();
-    launch::converse(&cfg, &dir, &project, launch::Talk::Action { name, prompt })
+    launch::converse(cfg, &dir, &project, launch::Talk::Action { name, prompt })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_custom_actions_need_a_colon() {
+        assert_eq!(
+            (label("plan"), label("review")),
+            ("plan".into(), ":review".into())
+        );
+        for word in ["plan", ":plan"] {
+            assert_eq!(parse_label(word), Some("plan"));
+        }
+        assert_eq!(parse_label(":review"), Some("review"));
+        assert_eq!(parse_label("review"), None);
+        assert_eq!(parse_label(":"), Some(""));
+    }
 }

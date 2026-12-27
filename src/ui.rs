@@ -1,5 +1,6 @@
 //! 利用者とのやりとり。何を聞き、何を見せるか。色は theme、描画は term / picker / input が持つ。
 
+use crate::action;
 use crate::config::{self, Config};
 use crate::db;
 use crate::editor::Editor;
@@ -224,35 +225,35 @@ pub fn select_action(actions: &[db::Action]) -> Option<usize> {
         .iter()
         .map(|a| picker::Item::new(&a.name, "", &a.description))
         .collect();
-    picker::pick_one(&items, 0, 0)
+    picker::pick_one(&items, 0, &[])
 }
 
 pub enum Next {
     Action(db::Action),
     Resume,
-    Lookup,
+    New,
+    Config,
 }
 
 /// ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
 pub fn select_next(mut actions: Vec<db::Action>) -> Option<Next> {
-    const HEAD: [(&str, &str); 2] = [
-        ("resume", "さっきの会話に戻る"),
-        ("lookup", "見に行くディレクトリを選び直す"),
+    let mut items = vec![
+        picker::Item::new("resume", "", "さっきの会話に戻る"),
+        picker::Item::new("new", "", "見に行くディレクトリと指示を見直す"),
     ];
-    let mut items: Vec<picker::Item> = HEAD
-        .iter()
-        .map(|(name, body)| picker::Item::new(name, "", body))
-        .collect();
+    let first = items.len();
     items.extend(
         actions
             .iter()
-            .map(|a| picker::Item::new(&format!(":{}", a.name), "", &a.description)),
+            .map(|a| picker::Item::new(&action::label(&a.name), "", &a.description)),
     );
-    gap();
-    Some(match picker::pick_one(&items, 0, HEAD.len())? {
+    let config = items.len();
+    items.push(picker::Item::new("config", "", "設定を変える"));
+    Some(match picker::pick_one(&items, 0, &[1, config])? {
         0 => Next::Resume,
-        1 => Next::Lookup,
-        i => Next::Action(actions.swap_remove(i - HEAD.len())),
+        1 => Next::New,
+        i if i == config => Next::Config,
+        i => Next::Action(actions.swap_remove(i - first)),
     })
 }
 
@@ -265,13 +266,13 @@ pub fn select_setting(cfg: &Config, cursor: usize) -> Option<usize> {
             picker::Item::new(key, if is_default { "default" } else { "" }, value)
         })
         .collect();
-    picker::pick_one(&items, cursor, 0)
+    picker::pick_one(&items, cursor, &[])
 }
 
 pub fn select_agent(names: &[String], current: &str) -> Option<String> {
     let items: Vec<picker::Item> = names.iter().map(|n| picker::Item::new(n, "", "")).collect();
     let cursor = names.iter().position(|n| n == current).unwrap_or(0);
-    picker::pick_one(&items, cursor, 0).map(|i| names[i].clone())
+    picker::pick_one(&items, cursor, &[]).map(|i| names[i].clone())
 }
 
 /// 設定の値を直させる。空は、既定値に戻すこと。

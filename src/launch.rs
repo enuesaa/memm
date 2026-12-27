@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::db::{self, Db};
 use crate::{project, term, ui, web};
 use nix::sys::signal::{Signal, kill};
@@ -34,8 +34,20 @@ const HEARING_PROMPT: &str = "\
 - 音声入力の誤認識と思われる箇所や、意味が通らない箇所も聞き返す。それ以外は聞き返さない。
 - 「このリポジトリ」のような言葉は、下の frontmatter の lookup を指す。そこから分かることは聞き返さない。
 - 解釈、提案、調査、作業はしない。README.md 以外のファイルは読まず、書かない。
-- 聞き返しをすべて終えてから、最後に1回で書く。書くと、この会話は自動で閉じる。
-最初の返事は「どうぞ話してください。何のためかも教えてください」だけにする。";
+- 聞き返しをすべて終えてから、最後に1回で書く。書くと、この会話は自動で閉じる。";
+
+const HEARING_FIRST: &str =
+    "最初の返事は「どうぞ話してください。何のためかも教えてください」だけにする。";
+
+const HEARING_AGAIN: &str = "\
+これは聞き取りの続きです。下の本文と purpose は、前に私が話した内容です。これを土台にして直してください。
+- これから話す内容に合わせて、足すか直す。触れなかった部分は、そのまま残す。消すのは、いらないと言われたときだけ。
+- 前の内容と食い違うときは、新しく話した方に合わせる。どちらか分からなければ聞く。
+- purpose は、変わったときだけ直す。話に出なくても聞き返さない。
+- 最後は、つぎはぎではなく、1つの文章として読めるように整える。
+最初の返事は「前の内容をもとに直します。変えたいことや足したいことを話してください」だけにする。
+
+今の本文:";
 
 /// 新規起動のコマンドが見つかるか。プロジェクトを作る前に確かめる。
 pub fn check(cfg: &Config) -> Result<(), String> {
@@ -58,24 +70,33 @@ pub fn check(cfg: &Config) -> Result<(), String> {
 }
 
 /// 聞き取り用のエージェントを新規セッションで起動する。README に書き終えたら終了させる。
-pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<(), String> {
+/// もう書いてあれば、それを土台に直させる。内容が変わったら true。
+pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<bool, String> {
     let cmdline = cfg.agent_cmd("new")?;
+    let before = project::heard(project);
+    let (frontmatter, body) = project::readme_parts(project)?;
+    let then = match before {
+        Some(_) => format!("{HEARING_AGAIN}\n{}", body.trim()),
+        None => HEARING_FIRST.to_string(),
+    };
     let prompt = format!(
-        "{HEARING_PROMPT}\n\n今の README.md の frontmatter:\n{}",
-        project::frontmatter(project)?.trim_end()
+        "{HEARING_PROMPT}\n{then}\n\n今の README.md の frontmatter:\n{}",
+        frontmatter.trim_end()
     );
     // 続けて書き直すことがあるので、内容が落ち着くまで待つ
-    const SETTLE: Duration = Duration::from_secs(3);
+    // やり直しでは本文と purpose が初めからあり、片方だけ書いた状態を見分けられないので、長めに待つ
+    let settle = Duration::from_secs(if before.is_some() { 8 } else { 3 });
     let mut seen = None;
     let mut since = Instant::now();
     let written = || {
-        let now = project::heard(project);
+        let now = project::heard(project).filter(|text| before.as_ref() != Some(text));
         if now != seen {
             (seen, since) = (now, Instant::now());
         }
-        seen.is_some() && since.elapsed() >= SETTLE
+        seen.is_some() && since.elapsed() >= settle
     };
-    converse_once(&cmdline, Some(&prompt), dir, project, written).map(|_| ())
+    converse_once(&cmdline, Some(&prompt), dir, project, written)?;
+    Ok(project::heard(project) != before)
 }
 
 enum Ended {
@@ -253,14 +274,15 @@ fn record_talk(project: &str, action: &str) {
 
 /// 会話を始める。利用者が終了させたら、その終了コードを返す。
 /// ビューアーから止められたときは、次の会話を選ばせて続ける。
-pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<i32, String> {
+pub fn converse(mut cfg: Config, dir: &Path, project: &str, first: Talk) -> Result<i32, String> {
     let mut talk = first;
     loop {
-        if let Ended::Exited(status) = run_talk(cfg, dir, project, &talk)? {
+        if let Ended::Exited(status) = run_talk(&cfg, dir, project, &talk)? {
             return Ok(status.code().unwrap_or(1));
         }
         ui::gap();
         ui::step("stopped. what's next?");
+        ui::gap();
         let mut note = None;
         talk = loop {
             match ui::select_next(Db::open()?.list_actions()?) {
@@ -269,12 +291,23 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
                     break Talk::Action { name, prompt };
                 }
                 Some(ui::Next::Resume) => break Talk::Resume { note },
-                Some(ui::Next::Lookup) => match change_lookup(project) {
-                    Ok(true) => note = Some(LOOKUP_CHANGED),
-                    Ok(false) => {}
+                Some(ui::Next::New) => match start_over(&cfg, dir, project) {
+                    Ok(Redo::Heard) => break Talk::Discuss,
+                    Ok(Redo::LookupOnly) => note = Some(LOOKUP_CHANGED),
+                    Ok(Redo::Canceled) => continue,
+                    Ok(Redo::Unchanged) => {}
+                    Err(e) => ui::warn(&e),
+                },
+                Some(ui::Next::Config) => match config::edit().and_then(|_| Config::load()) {
+                    Ok(new) => {
+                        cfg = new;
+                        continue;
+                    }
                     Err(e) => ui::warn(&e),
                 },
             }
+            // 選び直した結果や警告を出したので、次の一覧との間を空ける
+            ui::gap();
         };
         if let Err(e) = project::refresh_frontmatter(project) {
             ui::warn(&e);
@@ -282,17 +315,37 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
     }
 }
 
-/// lookup を選び直させて、README に書く。変わったら true。
-fn change_lookup(project: &str) -> Result<bool, String> {
+enum Redo {
+    /// 何も表示せずに戻った
+    Canceled,
+    Unchanged,
+    LookupOnly,
+    /// 聞き取りをやり直した。続けて新しい議論を始める
+    Heard,
+}
+
+/// 今のプロジェクトで、lookup の選択と聞き取りをやり直す。
+fn start_over(cfg: &Config, dir: &Path, project: &str) -> Result<Redo, String> {
     let current = project::lookup(project)?;
-    let roots = Config::load()?.lookup_roots();
+    let roots = cfg.lookup_roots();
     if roots.is_empty() {
         ui::guide("To list candidates: memm config set lookup.roots \"<dir>\"");
     }
-    match ui::select_lookup(&roots, &current) {
-        Some(dirs) if dirs != current => project::set_lookup(project, &dirs).map(|()| true),
-        _ => Ok(false),
+    let Some(dirs) = ui::select_lookup(&roots, &current) else {
+        return Ok(Redo::Canceled);
+    };
+    let changed = dirs != current;
+    if changed {
+        project::set_lookup(project, &dirs)?;
     }
+    if ui::confirm("Redo the hearing?") && hear(cfg, dir, project)? {
+        return Ok(Redo::Heard);
+    }
+    Ok(if changed {
+        Redo::LookupOnly
+    } else {
+        Redo::Unchanged
+    })
 }
 
 fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ended, String> {

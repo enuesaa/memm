@@ -60,11 +60,12 @@ pub fn pick(items: &[Item], with_create: bool) -> Option<Picked> {
 }
 
 /// 1つ選ばせる。カーソルは `cursor` 番目から始める。
-/// `head` が0でなければ、`head` 件目までと残りの間に空行を入れる。
-pub fn pick_one(items: &[Item], cursor: usize, head: usize) -> Option<usize> {
+/// `gaps` は、上に空行を入れる項目の番号。
+pub fn pick_one(items: &[Item], cursor: usize, gaps: &[usize]) -> Option<usize> {
     let mode = Mode::One { with_create: false };
     let mut st = State::new(items, mode, page_for(items));
-    (st.cursor, st.head) = (cursor, head);
+    st.cursor = cursor;
+    st.gaps = gaps.to_vec();
     match term::run(st)? {
         Picked::Item(i) => Some(i),
         _ => None,
@@ -103,8 +104,8 @@ struct State<'a> {
     /// 項目の表示を始める位置
     offset: usize,
     checked: BTreeSet<usize>,
-    /// この件数の後に空行を入れる。0 なら入れない
-    head: usize,
+    /// 上に空行を入れる項目の番号
+    gaps: Vec<usize>,
 }
 
 /// 列の幅。0 の列は出さない。
@@ -133,7 +134,7 @@ impl<'a> State<'a> {
             cursor: 0,
             offset: 0,
             checked: BTreeSet::new(),
-            head: 0,
+            gaps: vec![],
         }
     }
 
@@ -279,7 +280,7 @@ impl Prompt for State<'_> {
 
     fn height(&self) -> usize {
         let (status, query) = (1, 1);
-        self.page + usize::from(self.head > 0) + status + usize::from(self.with_create()) + query
+        self.page + self.gaps.len() + status + usize::from(self.with_create()) + query
     }
 
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> Option<Option<Picked>> {
@@ -325,7 +326,7 @@ impl Prompt for State<'_> {
         let filtered = self.filtered();
         // 一覧を開いたまま端末を低くされても、カーソルの行を見せる
         let others = 1
-            + usize::from(self.head > 0)
+            + self.gaps.len()
             + usize::from(self.with_create())
             + usize::from(!self.query.is_empty());
         let page = self
@@ -341,11 +342,12 @@ impl Prompt for State<'_> {
             .take(page)
             .map(|(pos, &i)| self.row(i, pos == self.cursor, &cols))
             .collect();
-        let shown = &filtered[offset.min(filtered.len())..];
-        let head = shown[..out.len()].iter().filter(|&&i| i < self.head);
-        let head = head.count();
-        if head > 0 && head < out.len() {
-            out.insert(head, Line::default());
+        // 下から入れて、まだ入れていない位置をずらさない。見えている組の間だけに入れる
+        for pos in (1..out.len()).rev() {
+            let (above, below) = (filtered[offset + pos - 1], filtered[offset + pos]);
+            if self.gaps.iter().any(|&g| above < g && g <= below) {
+                out.insert(pos, Line::default());
+            }
         }
         out.push(self.status(filtered.len(), filtered.len().saturating_sub(offset + page)));
         if self.with_create() {
@@ -584,7 +586,7 @@ mod tests {
     fn blank_line_separates_the_groups() {
         let it = items();
         let mut st = State::new(&it, ONE, 3);
-        st.head = 1;
+        st.gaps = vec![1];
         let blank = |st: &State| {
             let lines = draw(st, 60);
             assert!(lines.len() <= st.height());
@@ -593,6 +595,9 @@ mod tests {
         assert_eq!(blank(&st), Some(1));
         key(&mut st, KeyCode::Down);
         assert!(draw(&st, 60)[2].to_string().starts_with("❯ beta"));
+        st.gaps = vec![1, 2];
+        let lines = draw(&st, 60);
+        assert!(lines[1].width() == 0 && lines[3].width() == 0 && lines.len() <= st.height());
         // 片方だけになったら、空行は入れない
         key(&mut st, KeyCode::Char('m'));
         assert_eq!(blank(&st), None);

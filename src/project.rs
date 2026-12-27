@@ -186,10 +186,14 @@ pub fn body_line(name: &str) -> Option<String> {
     frontmatter::first_body_line(&read_readme(name).ok()?)
 }
 
-/// README の frontmatter。`---` の行は含まない。
-pub fn frontmatter(name: &str) -> Result<String, String> {
+/// README の (frontmatter, 本文)。`---` の行は含まない。
+pub fn readme_parts(name: &str) -> Result<(String, String), String> {
     let text = read_readme(name)?;
-    Ok(frontmatter::split(&text).0.unwrap_or_default().to_string())
+    let (frontmatter, body) = frontmatter::split(&text);
+    Ok((
+        frontmatter.unwrap_or_default().to_string(),
+        body.to_string(),
+    ))
 }
 
 /// 聞き取りが済んでいれば、README の内容を返す。

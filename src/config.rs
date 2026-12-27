@@ -164,7 +164,7 @@ fn set(key: &str, value: &str) -> Result<(), String> {
 }
 
 /// 設定画面。一覧から選んで直すことを、Esc まで繰り返す。
-fn edit() -> Res {
+pub fn edit() -> Res {
     term::require_terminal()?;
     let mut cursor = 0;
     loop {

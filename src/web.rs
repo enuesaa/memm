@@ -8,8 +8,8 @@
 //! - Markdown 内の生の HTML は文字として表示し、CSP でスクリプトと外部の読み込みを止める
 
 use crate::db::{Action, Db};
-use crate::frontmatter;
 use crate::launch::{self, Current};
+use crate::{action, frontmatter};
 use pulldown_cmark::{Event, Options, Parser};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -293,9 +293,9 @@ fn action_list(actions: &[Action], current: Option<&Current>) -> String {
                 false => ("", ""),
             };
             let [name, description, prompt] =
-                [&a.name, &a.description, &a.prompt].map(|s| html_escape(s));
+                [&action::label(&a.name), &a.description, &a.prompt].map(|s| html_escape(s));
             format!(
-                "<div{class}><details><summary><code>:{name}</code> {description}</summary><pre>{prompt}</pre></details>{stop}</div>"
+                "<div{class}><details><summary><code>{name}</code> {description}</summary><pre>{prompt}</pre></details>{stop}</div>"
             )
         })
         .collect();
