@@ -3,7 +3,6 @@ mod db;
 mod launch;
 mod project;
 mod ui;
-mod voice;
 
 use clap::{Parser, Subcommand};
 use std::process::exit;
@@ -36,11 +35,6 @@ enum Cmd {
         #[command(subcommand)]
         command: ActionCmd,
     },
-    /// Manage the speech recognition model
-    Model {
-        #[command(subcommand)]
-        command: ModelCmd,
-    },
     /// Show or change settings
     Config {
         #[command(subcommand)]
@@ -49,14 +43,6 @@ enum Cmd {
     /// `:<action>` runs an action. `:` lists actions
     #[command(external_subcommand)]
     External(Vec<String>),
-}
-
-#[derive(Subcommand)]
-enum ModelCmd {
-    /// Download the model (large-v3-turbo)
-    Pull,
-    /// Remove the model
-    Rm,
 }
 
 #[derive(Subcommand)]
@@ -97,7 +83,6 @@ fn main() {
         Some(Cmd::Rm { name }) => cmd_rm(&name),
         Some(Cmd::Action { command }) => cmd_action(command),
         Some(Cmd::Config { command }) => cmd_config(command),
-        Some(Cmd::Model { command }) => cmd_model(command),
         Some(Cmd::External(args)) => cmd_external(&args),
     };
     match result {
@@ -342,29 +327,6 @@ fn cmd_config(cmd: ConfigCmd) -> Res {
                 println!("Reset '{key}' to default");
             } else {
                 println!("'{key}' is already default");
-            }
-        }
-    }
-    Ok(0)
-}
-
-fn cmd_model(cmd: ModelCmd) -> Res {
-    match cmd {
-        ModelCmd::Pull => {
-            let path = voice::model_path();
-            if path.is_file() {
-                println!("Already installed: {}", path.display());
-                return Ok(0);
-            }
-            eprintln!("Downloading to {}", path.display());
-            let bytes = voice::download(voice::MODEL_URL, &path)?;
-            println!("Done ({} MB)", bytes >> 20);
-        }
-        ModelCmd::Rm => {
-            if voice::remove_model()? {
-                println!("Removed {}", voice::model_path().display());
-            } else {
-                println!("No model installed");
             }
         }
     }

@@ -12,12 +12,3 @@ serde_yaml = "0.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
 unicode-width = "0.2"
 console = "0.15"
-cpal = "0.18.2"
-ureq = "3.6.1"
-
-# whisper.cpp を埋め込む。macOS は Metal を有効にする
-[target.'cfg(target_os = "macos")'.dependencies]
-whisper-rs = { version = "0.16", features = ["metal"] }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-whisper-rs = "0.16"

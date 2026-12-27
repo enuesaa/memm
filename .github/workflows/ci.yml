@@ -12,7 +12,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
-      # cpal(録音)が ALSA を使う。whisper.cpp のビルドには cmake が要る(runner に入っている)
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-
       - run: cargo build
