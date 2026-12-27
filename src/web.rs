@@ -79,14 +79,14 @@ pub fn serve(dir: &Path, project: &str, port: u16) -> Result<u16, String> {
                     }
                 });
                 let url = format!("http://localhost:{p}/");
-                eprintln!("Viewer: {url}");
+                crate::ui::info(&format!("viewer     {url}"));
                 open_browser(&url);
                 return Ok(p);
             }
             Err(e) => last_err = e.to_string(),
         }
     }
-    Err(format!("ビューアーを起動できません(ポート {port} から20個が使用中): {last_err}"))
+    Err(format!("cannot start viewer (ports {port}-{} are in use): {last_err}", port.saturating_add(19)))
 }
 
 fn open_browser(url: &str) {

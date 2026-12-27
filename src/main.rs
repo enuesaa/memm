@@ -1,6 +1,7 @@
 mod config;
 mod db;
 mod launch;
+mod picker;
 mod project;
 mod ui;
 mod web;
@@ -72,6 +73,10 @@ enum ActionCmd {
 
 fn main() {
     let cli = Cli::parse();
+    ui::init();
+    // エージェントの実行中に Ctrl-C を押しても、memm だけが先に死なないようにする。
+    // Ctrl-C はエージェントにも届くので、止めるかどうかはエージェントが決める。
+    let _ = ctrlc::set_handler(|| {});
     let result = match cli.command {
         None => cmd_default(),
         Some(Cmd::New) => cmd_new(),
@@ -82,10 +87,11 @@ fn main() {
         Some(Cmd::Config { command }) => cmd_config(command),
         Some(Cmd::External(args)) => cmd_external(&args),
     };
+    ui::restore_terminal();
     match result {
         Ok(code) => exit(code),
         Err(e) => {
-            eprintln!("error: {e}");
+            ui::error(&e);
             exit(1);
         }
     }
@@ -114,23 +120,29 @@ fn cmd_new() -> Res {
         return Ok(0);
     };
     let dir = project::create(&name, &dirs)?;
-    eprintln!("Project: {}", dir.display());
+    ui::step(&format!("created {name}"));
+    ui::info(&dir.display().to_string());
+    for d in &dirs {
+        ui::info(&format!("lookupDir  {d}"));
+    }
     launch::open_editor(&cfg, &dir, &name);
 
     // 聞き取り: 指示を README の本文に書かせる。終わったら本番を新規セッションで起動する
-    eprintln!("聞き取りを始めます。README.md に書かれたら、エージェントを終了してください");
+    ui::step("hearing");
+    ui::info("Speak to the agent. Exit it once the instruction is written to README.md");
     launch::hear(&cfg, &dir, &name)?;
     if !project::has_instruction(&name) {
-        eprintln!("README.md に指示が書かれていません");
+        ui::warn("No instruction in README.md");
         let Some(first) = ui::ask_first_prompt() else {
             return Ok(0);
         };
         project::append_body(&name, &first)?;
         if !project::has_instruction(&name) {
-            eprintln!("指示がないため、エージェントは起動しません");
+            ui::warn("No instruction. The agent is not started");
             return Ok(0);
         }
     }
+    ui::step("starting agent");
     launch::start(&cfg, &dir, &name, None)
 }
 
@@ -153,11 +165,12 @@ fn resume_project(name: &str) -> Res {
     let dir = project::dir(name);
     let cfg = config::Config::load()?;
     if let Err(e) = project::refresh_frontmatter(name) {
-        eprintln!("warning: {e}");
+        ui::warn(&e);
     }
+    ui::step(&format!("resuming {name}"));
     if let Some(dirs) = project::meta(name).dirs {
         for d in dirs {
-            eprintln!("  dir: {}", d.path);
+            ui::info(&format!("lookupDir  {}", d.path));
         }
     }
     launch::open_editor(&cfg, &dir, name);
@@ -181,13 +194,7 @@ fn cmd_rm(name: &str) -> Res {
     if !dir.exists() {
         return Err(format!("Project '{name}' does not exist"));
     }
-    let confirm = dialoguer::Confirm::new()
-        .with_prompt(format!("Remove '{name}' ({})?", dir.display()))
-        .default(false)
-        .interact();
-    let _ = console::Term::stderr().show_cursor();
-    let confirm = confirm.unwrap_or(false);
-    if confirm {
+    if ui::confirm(&format!("Remove '{name}'? ({})", dir.display())) {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("Failed to remove: {e}"))?;
         println!("Removed '{name}'");
     }
@@ -319,7 +326,7 @@ fn cmd_config(cmd: ConfigCmd) -> Res {
                 let cfg = config::Config::load()?;
                 for field in ["new", "resume"] {
                     if let Err(e) = cfg.agent_cmd(field) {
-                        eprintln!("warning: {e}");
+                        ui::warn(&e);
                     }
                 }
             }

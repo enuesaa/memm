@@ -74,10 +74,10 @@ impl Config {
     pub fn load() -> Result<Config, String> {
         let legacy = config_dir().join("config.toml");
         if legacy.exists() {
-            eprintln!(
-                "warning: {} は使われません。`memm config set` で設定してください",
+            crate::ui::warn(&format!(
+                "{} is no longer used. Use `memm config set` instead",
                 legacy.display()
-            );
+            ));
         }
         let db = crate::db::Db::open()?;
         Ok(Config::from_overrides(&db.list_config()?))

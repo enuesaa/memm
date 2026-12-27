@@ -75,7 +75,7 @@ pub fn lookup_candidates(roots: &[String]) -> Vec<String> {
     for root in roots {
         let base = expand_tilde(root);
         let Ok(rd) = fs::read_dir(&base) else {
-            eprintln!("warning: {root} を読めません");
+            crate::ui::warn(&format!("cannot read {root}"));
             continue;
         };
         let mut dirs: Vec<String> = rd
@@ -253,7 +253,7 @@ pub fn meta(name: &str) -> Meta {
     match serde_yaml::from_str(fm) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("warning: {name}/README.md の frontmatter を読めません: {e}");
+            crate::ui::warn(&format!("cannot parse frontmatter of {name}/README.md: {e}"));
             Meta::default()
         }
     }
@@ -311,7 +311,7 @@ pub fn refresh_frontmatter(name: &str) -> Result<bool, String> {
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let Some(updated) = apply_managed(&text) else {
         return Err(format!(
-            "{}: frontmatter が閉じられていないため更新しません",
+            "{}: frontmatter is not closed. Not updated",
             path.display()
         ));
     };

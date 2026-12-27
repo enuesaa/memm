@@ -37,13 +37,13 @@ fn run(cmdline: &str, extra: Option<&str>, dir: &Path, project: &str) -> Result<
 pub fn open_editor(cfg: &Config, dir: &Path, project: &str) {
     if cfg.editor() == "web" {
         if let Err(e) = crate::web::serve(dir, project, cfg.web_port()) {
-            eprintln!("warning: {e}");
+            crate::ui::warn(&e);
         }
         return;
     }
     let cmdline = format!("{} .", cfg.editor());
     if let Err(e) = run(&cmdline, None, dir, project) {
-        eprintln!("warning: {e}");
+        crate::ui::warn(&e);
     }
 }
 
@@ -64,7 +64,7 @@ pub fn resume(cfg: &Config, dir: &Path, project: &str) -> Result<i32, String> {
     let started = Instant::now();
     let status = run(&cmdline, None, dir, project)?;
     if !status.success() && started.elapsed() < Duration::from_secs(3) {
-        eprintln!("再開できる会話がないため、新規で起動します");
+        crate::ui::info("No conversation to resume. Starting a new one");
         return start(cfg, dir, project, None);
     }
     Ok(status.code().unwrap_or(1))
