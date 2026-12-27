@@ -65,7 +65,7 @@ fn body_width(name_w: usize, time_w: usize) -> usize {
 pub fn select(with_create: bool) -> Option<Choice> {
     let projects = project::list();
     if projects.is_empty() && !with_create {
-        eprintln!("No projects yet. Create one with: memm new <name>");
+        eprintln!("No projects yet. Create one with: memm new");
         return None;
     }
     let name_w = projects.iter().map(|n| n.width()).max().unwrap_or(0);
@@ -93,10 +93,36 @@ pub fn select(with_create: bool) -> Option<Choice> {
 pub fn ask_name() -> Option<String> {
     let result = dialoguer::Input::<String>::new()
         .with_prompt("Project name")
-        .validate_with(|s: &String| project::validate_name(s))
+        .validate_with(|s: &String| {
+            project::validate_name(s)?;
+            if project::exists(s) {
+                return Err(format!("'{s}' already exists"));
+            }
+            Ok(())
+        })
         .interact_text();
     let _ = console::Term::stderr().show_cursor();
     result.ok()
+}
+
+/// lookupDirs を複数選択させる。候補がなければ空で返す。None はキャンセル。
+pub fn select_lookup_dirs(roots: &[String]) -> Option<Vec<String>> {
+    let candidates = project::lookup_candidates(roots);
+    if candidates.is_empty() {
+        if roots.is_empty() {
+            eprintln!(
+                "hint: `memm config set lookup.roots \"~/repos\"` で lookupDirs の候補を出せます"
+            );
+        }
+        return Some(vec![]);
+    }
+    let result = dialoguer::MultiSelect::new()
+        .with_prompt("lookupDirs (Space で選択 / Enter で確定)")
+        .items(&candidates)
+        .interact_opt();
+    let _ = console::Term::stderr().show_cursor();
+    let picked = result.ok().flatten()?;
+    Some(picked.into_iter().map(|i| candidates[i].clone()).collect())
 }
 
 /// 最初の指示を聞く。空でもよい。None はキャンセル。

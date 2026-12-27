@@ -18,11 +18,7 @@ struct Cli {
 enum Cmd {
     /// Create a new project and start the agent
     #[command(visible_alias = "n")]
-    New {
-        name: Option<String>,
-        /// First instruction for the agent. Also written to README.md
-        prompt: Option<String>,
-    },
+    New,
     /// Resume a project
     #[command(visible_alias = "r")]
     Resume { name: Option<String> },
@@ -77,7 +73,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         None => cmd_default(),
-        Some(Cmd::New { name, prompt }) => cmd_new(name, prompt),
+        Some(Cmd::New) => cmd_new(),
         Some(Cmd::Resume { name }) => cmd_resume(name),
         Some(Cmd::Ls) => cmd_ls(),
         Some(Cmd::Rm { name }) => cmd_rm(&name),
@@ -99,37 +95,42 @@ type Res = Result<i32, String>;
 fn cmd_default() -> Res {
     match ui::select(true) {
         Some(ui::Choice::Project(name)) => resume_project(&name),
-        Some(ui::Choice::Create) => cmd_new(None, None),
+        Some(ui::Choice::Create) => cmd_new(),
         None => Ok(0),
     }
 }
 
-fn cmd_new(name: Option<String>, prompt: Option<String>) -> Res {
-    let name = match name {
-        Some(n) => n,
-        None => match ui::ask_name() {
-            Some(n) => n,
-            None => return Ok(0),
-        },
+fn cmd_new() -> Res {
+    let Some(name) = ui::ask_name() else {
+        return Ok(0);
     };
     project::validate_name(&name)?;
     if project::exists(&name) {
         return Err(format!("Project '{name}' already exists"));
     }
-    let first = match prompt {
-        Some(p) => p,
-        None => match ui::ask_first_prompt() {
-            Some(p) => p,
-            None => return Ok(0),
-        },
-    };
-    let first = first.trim();
-    let first = (!first.is_empty()).then_some(first);
-    let dir = project::create(&name, first)?;
-    eprintln!("Project: {}", dir.display());
     let cfg = config::Config::load()?;
+    let Some(dirs) = ui::select_lookup_dirs(&cfg.lookup_roots()) else {
+        return Ok(0);
+    };
+    let dir = project::create(&name, &dirs)?;
+    eprintln!("Project: {}", dir.display());
     launch::open_editor(&cfg, &dir, &name);
-    launch::start(&cfg, &dir, &name, first)
+
+    // 聞き取り: 指示を README の本文に書かせる。終わったら本番を新規セッションで起動する
+    eprintln!("聞き取りを始めます。README.md に書かれたら、エージェントを終了してください");
+    launch::hear(&cfg, &dir, &name)?;
+    if !project::has_instruction(&name) {
+        eprintln!("README.md に指示が書かれていません");
+        let Some(first) = ui::ask_first_prompt() else {
+            return Ok(0);
+        };
+        project::append_body(&name, &first)?;
+        if !project::has_instruction(&name) {
+            eprintln!("指示がないため、エージェントは起動しません");
+            return Ok(0);
+        }
+    }
+    launch::start(&cfg, &dir, &name, None)
 }
 
 fn cmd_resume(name: Option<String>) -> Res {

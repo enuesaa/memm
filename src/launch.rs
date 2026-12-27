@@ -5,6 +5,23 @@ use std::time::{Duration, Instant};
 
 pub const BASE_PROMPT: &str = "README.md を読んで従ってください。";
 
+/// `memm new` の聞き取り用。会話はさせず、聞き取った指示を README の本文に書かせるだけ。
+pub const HEARING_PROMPT: &str = "\
+あなたは聞き取り係です。これから私が話す内容(音声入力)を、このディレクトリの README.md の本文に書き取ってください。
+- 内容の解釈、提案、調査、作業はしない。
+- 音声入力の誤認識と思われる箇所や、意味が通らない箇所だけを聞き返す。それ以外は聞き返さない。
+- README.md の frontmatter(--- で囲まれた部分)と見出しは変えない。見出しの下に、整えた文章を書く。
+- README.md 以外のファイルは読まず、書かない。
+- 書き終えたら「書きました。終了してください」とだけ伝える。
+最初の返事は「どうぞ話してください」だけにする。";
+
+/// 聞き取り用のエージェントを新規セッションで起動し、終了まで待つ。
+pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<(), String> {
+    let cmdline = cfg.agent_cmd("new")?;
+    run(&cmdline, Some(HEARING_PROMPT), dir, project)?;
+    Ok(())
+}
+
 fn run(cmdline: &str, extra: Option<&str>, dir: &Path, project: &str) -> Result<ExitStatus, String> {
     let mut parts = cmdline.split_whitespace();
     let prog = parts.next().ok_or("Empty command in config")?;

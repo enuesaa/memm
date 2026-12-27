@@ -27,7 +27,7 @@ Claude Code / Codex / kiro-cli など、コーディングエージェントを�
 | `memm` | 一覧を表示。上が履歴、一番下に create new |
 | `memm r` / `memm resume` | 再開用の一覧(create new なし) |
 | `memm r <name>` / `memm resume <name>` | 名前を指定して直接再開 |
-| `memm n [name] [prompt]` / `memm new [name] [prompt]` | 新規作成。省略した name と prompt はその場で聞く |
+| `memm n` / `memm new` | 新規作成。名前、lookupDirs の選択、聞き取り、本番の起動の順に進む(引数は取らない) |
 | `memm :<action>` | action を実行(例: `memm :review`) |
 | `memm :` | action の一覧 |
 | `memm action add <name>` | action を追加。`$EDITOR` で書く |
@@ -41,7 +41,7 @@ Claude Code / Codex / kiro-cli など、コーディングエージェントを�
 | `memm doc` | frontmatter のスキーマを表示(優先度低) |
 | `memm check` | frontmatter を検証(優先度低) |
 
-一覧の1行は「名前 / 最終利用時刻 / 本文」。本文は README の本文のうち、見出しを除いた最初の空でない行(`memm new` の最初の指示が入る場所)。端末の幅に収め、あふれたら `…` で省略する。
+一覧の1行は「名前 / 最終利用時刻 / 本文」。本文は README の本文のうち、見出しを除いた最初の空でない行(`memm new` の聞き取りで書かれる指示が入る場所)。端末の幅に収め、あふれたら `…` で省略する。
 
 ## 起動の流れ
 
@@ -64,6 +64,7 @@ memm config unset agents.kiro.new      # 既定値に戻す
 | `agent` | `claude` | 使うエージェントの名前 |
 | `agents.<name>.new` | 下の表 | 新規起動のコマンド |
 | `agents.<name>.resume` | 下の表 | 再開起動のコマンド |
+| `lookup.roots` | (空) | lookupDirs の候補を探すディレクトリ。カンマ区切りで複数指定できる。例: `~/repos` |
 
 組み込みのエージェント(`agents.<name>` を設定していなければ、これを使う):
 
@@ -80,8 +81,16 @@ memm config unset agents.kiro.new      # 既定値に戻す
 - 起動するときは、使う方のコマンドだけを要求する。`new` だけを設定したエージェントでも、`memm new` は動く。`memm resume` は `resume` が未設定ならエラーにする。
 - 以前の `~/.config/memm/config.toml` は読まない。ファイルが残っていると、使われない旨の警告を出す。
 
-- `memm new`: 最初の指示(`prompt`)を受け取り、README の本文(見出しの下)に書く。`new` で起動し、初期プロンプトは「README.md を読んで従って」に最初の指示を続けたもの。指示は空でもよく、空なら本文には何も足さない。
-- `memm resume`: 起動前に README の frontmatter の `files` と `forAgents` を、`memm` が持つ最新の内容で上書きする。それ以外のキー(`lookupDirs` など)、本文、コメントには触れない。内容が変わらないときは書き込まない。そのあと `resume` で起動する。会話はプロジェクトのディレクトリ単位で分かれるので、`memm` 側でセッションを探す必要はない。過去の会話がなければ `new` にフォールバックする。
+- `memm new`: 次の順で進む。
+  1. 名前を聞く。使えない文字や、すでにある名前は、入力の時点で弾く。
+  2. lookupDirs を複数選択する。候補は、設定 `lookup.roots` の各ディレクトリの直下(隠しディレクトリを除く)。未設定なら選択は出さず、空で作る。
+  3. プロジェクトを作り、選んだディレクトリを frontmatter の `lookupDirs` に書く。エディタを開く。
+  4. 聞き取り用のエージェントを、新規セッションで起動する。聞き取り用は、話した内容(音声入力など)を README の本文に書き取るだけで、解釈、提案、調査はしない。誤認識や意味の通らない箇所だけを聞き返す。プロンプトは `memm` に組み込み。音声入力そのものはエージェント側の機能を使い、`memm` は扱わない。
+  5. 聞き取り用が終了したら、README の本文に指示があるかを確かめる。なければ、キーボードで入力させる。それでも空なら、本番は起動しない。
+  6. 本番のエージェントを、新規セッションで起動する(`claude -c` は使わない)。初期プロンプトは「README.md を読んで従って」。
+  
+  聞き取り用と本番は、同じエージェント(`agent` の設定)を使う。
+- `memm resume`: 聞き取りはしない。起動前に README の frontmatter の `files` と `forAgents` を、`memm` が持つ最新の内容で上書きする。それ以外のキー(`lookupDirs` など)、本文、コメントには触れない。内容が変わらないときは書き込まない。そのあと `resume` で起動する。会話はプロジェクトのディレクトリ単位で分かれるので、`memm` 側でセッションを探す必要はない。過去の会話がなければ `new` にフォールバックする。
 - エージェントは常にプロジェクトのルート(`~/.memm/<name>`)で起動する。
 
 再開時は、登録済みの `lookupDirs` を表示し、`+ add dir...` で追加できるダイアログを出す。

@@ -12,12 +12,86 @@ const MANAGED: &str = "files:
 forAgents: lookupDirs を見に行く。
 ";
 
-fn readme_template(name: &str, first: Option<&str>) -> String {
-    let mut s = format!("---\nlookupDirs: []\n{MANAGED}---\n\n# {name}\n");
+/// YAML のダブルクォート文字列にする。ディレクトリ名に `:` や `#` があっても壊れない。
+fn yaml_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn readme(name: &str, first: Option<&str>, dirs: &[String]) -> String {
+    let lookup = if dirs.is_empty() {
+        "lookupDirs: []\n".to_string()
+    } else {
+        let mut s = String::from("lookupDirs:\n");
+        for d in dirs {
+            s.push_str(&format!("  - path: {}\n", yaml_quote(d)));
+        }
+        s
+    };
+    let mut s = format!("---\n{lookup}{MANAGED}---\n\n# {name}\n");
     if let Some(f) = first.map(str::trim).filter(|f| !f.is_empty()) {
         s.push_str(&format!("\n{f}\n"));
     }
     s
+}
+
+#[cfg(test)]
+fn readme_template(name: &str, first: Option<&str>) -> String {
+    readme(name, first, &[])
+}
+
+/// `~` と `~/...` をホームに展開する。
+pub fn expand_tilde(p: &str) -> PathBuf {
+    let home = dirs::home_dir();
+    match (p, home) {
+        ("~", Some(h)) => h,
+        (p, Some(h)) if p.starts_with("~/") => h.join(&p[2..]),
+        (p, _) => PathBuf::from(p),
+    }
+}
+
+/// ホーム配下なら `~/...` の形にする。
+pub fn to_tilde(p: &Path) -> String {
+    if let Some(h) = dirs::home_dir() {
+        if let Ok(rel) = p.strip_prefix(&h) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    p.display().to_string()
+}
+
+/// lookupDirs の候補。各 root の直下のディレクトリ(隠しディレクトリを除く)を `~/...` の形で返す。
+pub fn lookup_candidates(roots: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for root in roots {
+        let base = expand_tilde(root);
+        let Ok(rd) = fs::read_dir(&base) else {
+            eprintln!("warning: {root} を読めません");
+            continue;
+        };
+        let mut dirs: Vec<String> = rd
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter(|e| e.path().is_dir()) // シンボリックリンク先のディレクトリも含める
+            .map(|e| to_tilde(&e.path()))
+            .collect();
+        dirs.sort();
+        for d in dirs {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    out
 }
 
 pub fn base_dir() -> PathBuf {
@@ -47,7 +121,7 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
-pub fn create(name: &str, first: Option<&str>) -> Result<PathBuf, String> {
+pub fn create(name: &str, dirs: &[String]) -> Result<PathBuf, String> {
     validate_name(name)?;
     let d = dir(name);
     if d.exists() {
@@ -57,7 +131,7 @@ pub fn create(name: &str, first: Option<&str>) -> Result<PathBuf, String> {
     let write = |file: &str, body: String| {
         fs::write(d.join(file), body).map_err(|e| format!("Failed to write {file}: {e}"))
     };
-    write("README.md", readme_template(name, first))?;
+    write("README.md", readme(name, None, dirs))?;
     write("RESULTS.md", "# RESULTS\n".to_string())?;
     write("NOTES.md", "# NOTES\n".to_string())?;
     Ok(d)
@@ -147,6 +221,26 @@ fn first_body_line(text: &str) -> Option<String> {
 pub fn body_line(name: &str) -> Option<String> {
     let text = fs::read_to_string(dir(name).join("README.md")).ok()?;
     first_body_line(&text)
+}
+
+/// README の本文に、見出し以外の内容(指示)があるか。
+pub fn has_instruction(name: &str) -> bool {
+    body_line(name).is_some()
+}
+
+/// README の末尾に段落として足す。空なら何もしない。
+pub fn append_body(name: &str, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let path = dir(name).join("README.md");
+    let mut s = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s.push_str(&format!("\n{text}\n"));
+    fs::write(&path, s).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn meta(name: &str) -> Meta {
@@ -244,6 +338,46 @@ pub fn from_path(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readme_with_lookup_dirs() {
+        let dirs = vec!["~/repos/memm".to_string(), "~/a: b #c \"q\"".to_string()];
+        let t = readme("x", None, &dirs);
+        let m: Meta = serde_yaml::from_str(frontmatter(&t).unwrap()).unwrap();
+        let paths: Vec<String> = m.dirs.unwrap().into_iter().map(|d| d.path).collect();
+        assert_eq!(paths, dirs);
+        // 管理キーの上書きで lookupDirs が消えない
+        assert_eq!(apply_managed(&t).unwrap(), t);
+        // 本文は見出しだけ(指示はまだない)
+        assert_eq!(first_body_line(&t), None);
+    }
+
+    #[test]
+    fn tilde_round_trip() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/a/b"), home.join("a/b"));
+        assert_eq!(expand_tilde("/tmp/x"), PathBuf::from("/tmp/x"));
+        assert_eq!(to_tilde(&home.join("a/b")), "~/a/b");
+        assert_eq!(to_tilde(Path::new("/tmp/x")), "/tmp/x");
+    }
+
+    #[test]
+    fn candidates_list_child_dirs() {
+        let root = std::env::temp_dir().join(format!("memm-cand-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["b", "a", ".hidden"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join("file.txt"), "").unwrap();
+        let r = root.display().to_string();
+        // 同じ root を2回渡しても重複しない
+        let got = lookup_candidates(&[r.clone(), r.clone()]);
+        assert_eq!(got, vec![format!("{r}/a"), format!("{r}/b")]);
+        // 存在しない root は飛ばす
+        assert!(lookup_candidates(&[format!("{r}/nope")]).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn name_validation() {

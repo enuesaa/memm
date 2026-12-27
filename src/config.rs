@@ -31,7 +31,7 @@ fn valid_agent_name(n: &str) -> bool {
 /// 設定できるキーか。
 pub fn validate_key(key: &str) -> Result<(), String> {
     let ok = match key {
-        "editor" | "agent" => true,
+        "editor" | "agent" | "lookup.roots" => true,
         _ => key
             .strip_prefix("agents.")
             .and_then(|r| r.rsplit_once('.'))
@@ -43,7 +43,7 @@ pub fn validate_key(key: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Unknown key '{key}'. Keys: editor, agent, agents.<name>.new, agents.<name>.resume"
+            "Unknown key '{key}'. Keys: editor, agent, agents.<name>.new, agents.<name>.resume, lookup.roots"
         ))
     }
 }
@@ -57,6 +57,7 @@ impl Config {
         };
         put("editor".into(), "code");
         put("agent".into(), "claude");
+        put("lookup.roots".into(), "");
         for (name, new, resume) in BUILTIN_AGENTS {
             put(format!("agents.{name}.new"), new);
             put(format!("agents.{name}.resume"), resume);
@@ -92,6 +93,19 @@ impl Config {
 
     pub fn editor(&self) -> &str {
         self.get("editor").map(|(v, _)| v).unwrap_or("code")
+    }
+
+    /// lookupDirs の候補を探す場所。`lookup.roots` をカンマで区切ったもの。
+    pub fn lookup_roots(&self) -> Vec<String> {
+        self.get("lookup.roots")
+            .map(|(v, _)| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn agent_name(&self) -> &str {
@@ -147,8 +161,15 @@ mod tests {
     }
 
     #[test]
+    fn lookup_roots_split_by_comma() {
+        assert!(Config::from_overrides(&[]).lookup_roots().is_empty());
+        let c = Config::from_overrides(&ov(&[("lookup.roots", " ~/repos , ~/work ,, ")]));
+        assert_eq!(c.lookup_roots(), vec!["~/repos", "~/work"]);
+    }
+
+    #[test]
     fn key_validation() {
-        for ok in ["editor", "agent", "agents.kiro.new", "agents.my-agent.resume"] {
+        for ok in ["editor", "agent", "agents.kiro.new", "agents.my-agent.resume", "lookup.roots"] {
             assert!(validate_key(ok).is_ok(), "{ok}");
         }
         for bad in ["", "foo", "agents", "agents.new", "agents..new", "agents.a.b.new", "agents.kiro.run"] {
