@@ -1,83 +1,94 @@
-//! 端末の対話と表示。プロジェクトの一覧は ratatui(picker.rs)、それ以外のプロンプトは inquire、色は console を使う。
+//! 利用者とのやりとり。何を聞き、何を見せるか。色は theme、描画は term / picker / input が持つ。
 
+use crate::db;
+use crate::editor::Editor;
+use crate::input::{Input, parse_yes_no};
 use crate::picker;
 use crate::project;
-use console::style;
-use inquire::ui::{Attributes, Color, RenderConfig, StyleSheet, Styled};
-use inquire::validator::Validation;
+use crate::term::{self, emit, label_cell, truncate_width};
+use crate::theme::{self, DIM, DONE, ERROR, PROGRESS, SUB, TEXT, WARN};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use std::time::SystemTime;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum Choice {
     Project(String),
     Create,
 }
 
-/// プロンプトの見た目を決める。main の最初に1回だけ呼ぶ。
-/// 色は picker と同じ3段階。端末の「灰色」は白に近く描かれることがあるので、すべて RGB で指定する。
-pub fn init() {
-    let accent = Color::Rgb { r: 0xE5, g: 0xC0, b: 0x7B }; // 選択中、入力した値
-    let text = Color::Rgb { r: 0xD7, g: 0xDA, b: 0xE0 }; // 選んでいない選択肢
-    let dim = Color::Rgb { r: 0x7F, g: 0x84, b: 0x8E }; // ラベル、補足
-    let mut cfg = RenderConfig::default()
-        .with_prompt_prefix(Styled::new("◆").with_fg(accent))
-        .with_answered_prompt_prefix(Styled::new("◇").with_fg(dim))
-        .with_highlighted_option_prefix(Styled::new("❯").with_fg(accent))
-        .with_scroll_up_prefix(Styled::new("↑").with_fg(dim))
-        .with_scroll_down_prefix(Styled::new("↓").with_fg(dim))
-        .with_selected_checkbox(Styled::new("◉").with_fg(accent))
-        .with_unselected_checkbox(Styled::new("◯").with_fg(dim))
-        .with_selected_option(Some(
-            StyleSheet::new().with_fg(accent).with_attr(Attributes::BOLD),
-        ))
-        .with_help_message(StyleSheet::new().with_fg(dim))
-        .with_answer(StyleSheet::new().with_fg(accent))
-        .with_canceled_prompt_indicator(Styled::new("canceled").with_fg(dim));
-    // 「name」「instruction」などのラベルは暗い灰色にして、入力した値(強調色)を目立たせる
-    cfg.prompt = StyleSheet::new().with_fg(dim);
-    cfg.option = StyleSheet::new().with_fg(text);
-    cfg.placeholder = StyleSheet::new().with_fg(dim);
-    inquire::set_global_render_config(cfg);
+fn span(text: &str, style: Style) -> Span<'static> {
+    Span::styled(text.to_string(), style)
 }
 
-// ---- メッセージ ----
-
-fn paint(s: &str, (r, g, b): (u8, u8, u8)) -> String {
-    use ratatui::crossterm::style::{Color as C, Stylize};
-    s.with(C::Rgb { r, g, b }).to_string()
+fn heading(mark: Color, msg: &str) {
+    emit(Line::from(vec![
+        span("◆ ", theme::fg(mark)),
+        span(msg, theme::bold(TEXT)),
+    ]));
 }
 
-/// 強調色(#E5C07B)で塗る。picker と inquire と同じ色にする。
-fn amber(s: &str) -> String {
-    paint(s, (0xE5, 0xC0, 0x7B))
-}
-
-/// ラベルや補足の暗い灰色(#7F848E)。
-fn dim(s: &str) -> String {
-    paint(s, (0x7F, 0x84, 0x8E))
-}
-
-/// 区切りの見出し。空行は入れない(`memm` の一覧の前だけが例外)。
+/// これから始まる手順の見出し。
 pub fn step(msg: &str) {
-    eprintln!("{} {}", amber("◆"), style(msg).bold());
+    heading(PROGRESS, msg);
 }
 
-/// 補足。見出しの下に字下げして薄く出す。
+/// 済んだことの見出し。
+pub fn done(msg: &str) {
+    heading(DONE, msg);
+}
+
+/// 補足。
 pub fn info(msg: &str) {
-    eprintln!("  {}", dim(msg));
+    emit(Line::from(vec![Span::raw("  "), span(msg, theme::fg(SUB))]));
+}
+
+/// 読んでほしい案内や、選んだ結果。補足より明るい。
+pub fn guide(msg: &str) {
+    emit(Line::from(vec![
+        Span::raw("  "),
+        span(msg, theme::fg(TEXT)),
+    ]));
 }
 
 pub fn warn(msg: &str) {
-    eprintln!("  {} {}", style("!").yellow().bold(), style(msg).yellow());
+    emit(Line::from(vec![
+        span("  ! ", theme::bold(WARN)),
+        span(msg, theme::fg(WARN)),
+    ]));
 }
 
 pub fn error(msg: &str) {
-    eprintln!("{} {}", style("error").red().bold(), msg);
+    emit(Line::from(vec![
+        span("error ", theme::bold(ERROR)),
+        span(msg, theme::fg(TEXT)),
+    ]));
 }
 
-// ---- 一覧の組み立て ----
+fn labeled(label: &str, value: &str, color: Color) {
+    emit(Line::from(vec![
+        Span::raw("  "),
+        span(&label_cell(label), theme::fg(DIM)),
+        span(value, theme::fg(color)),
+    ]));
+}
 
-pub fn relative_time(t: Option<SystemTime>) -> String {
+pub fn detail(label: &str, value: &str) {
+    labeled(label, value, SUB);
+}
+
+pub fn link(label: &str, url: &str) {
+    labeled(label, url, PROGRESS);
+}
+
+/// 済んだ質問を1行で残す。`none` は、答えがないときに代わりに出す文字。
+fn answered(label: &str, value: Option<&str>, none: &str) {
+    match value {
+        Some(v) => labeled(label, v, TEXT),
+        None => labeled(label, none, DIM),
+    }
+}
+
+fn relative_time(t: Option<SystemTime>) -> String {
     let Some(t) = t else { return "-".to_string() };
     let secs = SystemTime::now()
         .duration_since(t)
@@ -92,52 +103,36 @@ pub fn relative_time(t: Option<SystemTime>) -> String {
     }
 }
 
-/// 表示幅 `max` に収める。超えたら末尾を … にする。
-pub fn truncate_width(s: &str, max: usize) -> String {
-    if s.width() <= max {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0;
-    for c in s.chars() {
-        let cw = c.width().unwrap_or(0);
-        if w + cw > max.saturating_sub(1) {
-            break;
-        }
-        out.push(c);
-        w += cw;
-    }
-    out.push('…');
-    out
+fn to_items(projects: &[String]) -> Vec<picker::Item> {
+    projects
+        .iter()
+        .map(|n| {
+            picker::Item::new(
+                n,
+                &relative_time(project::last_used(n)),
+                &project::body_line(n).unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
-pub fn pad(s: &str, width: usize) -> String {
-    let w = s.width();
-    format!("{s}{}", " ".repeat(width.saturating_sub(w)))
-}
-
-// ---- プロンプト ----
-
-/// プロジェクトを選ばせる。`with_create` なら一番下に、空行を空けて create new を出す。
+/// プロジェクトを選ばせる。None はキャンセル。
 pub fn select(with_create: bool) -> Option<Choice> {
     let projects = project::list();
     if projects.is_empty() && !with_create {
         warn("No projects yet. Create one with `memm new`");
         return None;
     }
-    let items = to_items(&projects);
-    // 空行は `memm`(create new 付きの一覧)の前だけ。サブコマンドでは入れない
     if with_create {
         eprintln!();
     }
-    let picked = picker::pick(&items, with_create)?;
-    match picked {
+    match picker::pick(&to_items(&projects), with_create)? {
         picker::Picked::Item(i) => {
-            answered(&projects[i]);
+            guide(&projects[i]);
             Some(Choice::Project(projects[i].clone()))
         }
         picker::Picked::Create => {
-            answered("create new");
+            guide("create new");
             Some(Choice::Create)
         }
         picker::Picked::Many(_) => None,
@@ -151,52 +146,13 @@ pub fn select_many() -> Option<Vec<String>> {
         warn("No projects");
         return None;
     }
-    let items = to_items(&projects);
-    let picked = picker::pick_many(&items, None, true)?;
+    let picked = picker::pick_many(&to_items(&projects), None, true)?;
     let names: Vec<String> = picked.into_iter().map(|i| projects[i].clone()).collect();
-    answered(&names.join(", "));
+    guide(&names.join(", "));
     Some(names)
 }
 
-fn to_items(projects: &[String]) -> Vec<picker::Item> {
-    projects
-        .iter()
-        .map(|n| picker::Item {
-            name: n.clone(),
-            time: relative_time(project::last_used(n)),
-            body: project::body_line(n).unwrap_or_default(),
-        })
-        .collect()
-}
-
-/// 選んだ結果を1行で残す(inquire の回答済みの表示と揃える)。
-fn answered(s: &str) {
-    eprintln!("{} {}", dim("◇"), amber(s));
-}
-
-pub fn ask_name() -> Option<String> {
-    inquire::Text::new("name")
-        .with_placeholder("my-project")
-        .with_validator(|s: &str| {
-            let checked = project::validate_name(s).and_then(|_| {
-                if project::exists(s) {
-                    Err(format!("'{s}' already exists"))
-                } else {
-                    Ok(())
-                }
-            });
-            Ok::<Validation, inquire::CustomUserError>(match checked {
-                Ok(()) => Validation::Valid,
-                Err(e) => Validation::Invalid(e.into()),
-            })
-        })
-        .prompt_skippable()
-        .ok()
-        .flatten()
-}
-
 /// lookupDirs を複数選択させる。候補がなければ空で返す。None はキャンセル。
-/// 一覧は picker(prune と同じ)。何も選ばずに Enter で、lookupDirs なしで確定する。
 pub fn select_lookup_dirs(roots: &[String]) -> Option<Vec<String>> {
     let candidates = project::lookup_candidates(roots);
     if candidates.is_empty() {
@@ -207,50 +163,102 @@ pub fn select_lookup_dirs(roots: &[String]) -> Option<Vec<String>> {
     }
     let items: Vec<picker::Item> = candidates
         .iter()
-        .map(|c| picker::Item { name: c.clone(), time: String::new(), body: String::new() })
+        .map(|c| picker::Item::new(c, "", ""))
         .collect();
     let picked = picker::pick_many(&items, Some("lookupDirs"), false)?;
     let dirs: Vec<String> = picked.into_iter().map(|i| candidates[i].clone()).collect();
-    let shown = if dirs.is_empty() { "none".to_string() } else { dirs.join(", ") };
-    eprintln!("{} {} {}", dim("◇"), dim("lookupDirs"), amber(&shown));
+    answered(
+        "lookupDirs",
+        (!dirs.is_empty()).then(|| dirs.join(", ")).as_deref(),
+        "none",
+    );
     Some(dirs)
+}
+
+fn ask(label: &str, input: Input) -> Option<String> {
+    let answer = term::run(input);
+    answered(label, answer.as_deref(), "canceled");
+    answer
+}
+
+pub fn ask_action_name() -> Option<String> {
+    let input = Input::new("name", "review", |s| {
+        db::validate_action_name(s)?;
+        match db::Db::open()?.get_action(s)? {
+            Some(_) => Err(format!("'{s}' already exists")),
+            None => Ok(()),
+        }
+    });
+    ask("name", input)
+}
+
+pub fn ask_description(current: &str) -> Option<String> {
+    let input = Input::new("description", "empty to skip", |_| Ok(())).with_value(current);
+    ask("description", input)
+}
+
+/// 複数行のプロンプトを書かせる。
+pub fn ask_prompt(current: &str) -> Option<String> {
+    let answer = term::run(Editor::new("prompt", "what the agent should do", current));
+    let shown = answer.as_deref().map(|p| {
+        let more = match p.lines().count() {
+            1 => String::new(),
+            n => format!(" ({n} lines)"),
+        };
+        let (width, _) = term::size();
+        let room = width.saturating_sub(term::label_indent("prompt") + more.len());
+        let first = p.lines().next().unwrap_or_default();
+        format!("{}{more}", truncate_width(first, room))
+    });
+    answered("prompt", shown.as_deref(), "canceled");
+    answer
+}
+
+pub fn select_action(actions: &[db::Action]) -> Option<usize> {
+    let items: Vec<picker::Item> = actions
+        .iter()
+        .map(|a| picker::Item::new(&a.name, "", &a.description))
+        .collect();
+    match picker::pick(&items, false)? {
+        picker::Picked::Item(i) => Some(i),
+        _ => None,
+    }
+}
+
+pub fn ask_name() -> Option<String> {
+    let input = Input::new("name", "my-project", |s| {
+        project::validate_name(s)?;
+        if project::exists(s) {
+            return Err(format!("'{s}' already exists"));
+        }
+        Ok(())
+    });
+    ask("name", input)
 }
 
 /// 最初の指示を聞く。空でもよい。None はキャンセル。
 pub fn ask_first_prompt() -> Option<String> {
-    inquire::Text::new("instruction")
-        .with_placeholder("empty to skip")
-        .prompt_skippable()
-        .ok()
-        .flatten()
+    ask(
+        "instruction",
+        Input::new("instruction", "empty to skip", |_| Ok(())),
+    )
 }
 
+/// 確認する。空の Enter とキャンセルは No。
 pub fn confirm(msg: &str) -> bool {
-    inquire::Confirm::new(msg)
-        .with_default(false)
-        .prompt_skippable()
-        .ok()
-        .flatten()
-        .unwrap_or(false)
-}
-
-/// カーソルを表示に戻す。エージェントが隠したまま終了することがあるので、memm の終了時に必ず呼ぶ。
-pub fn restore_terminal() {
-    let _ = console::Term::stderr().show_cursor();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncate_by_display_width() {
-        assert_eq!(truncate_width("abc", 20), "abc");
-        // 全角10文字 = 幅20 はそのまま
-        assert_eq!(truncate_width("あいうえおかきくけこ", 20), "あいうえおかきくけこ");
-        // 11文字は幅19+… に切り詰め
-        let t = truncate_width("あいうえおかきくけこさ", 20);
-        assert!(t.width() <= 20);
-        assert!(t.ends_with('…'));
-    }
+    // 名前が長くても (y/N) は必ず見せる
+    let (width, _) = term::size();
+    let shown = truncate_width(msg, width.saturating_sub(20));
+    let input = Input::new(&format!("{shown} (y/N)"), "", |s| {
+        parse_yes_no(s)
+            .map(|_| ())
+            .ok_or_else(|| "Answer y or n".to_string())
+    });
+    let answer = term::run(input).and_then(|s| parse_yes_no(&s));
+    answered(
+        msg,
+        answer.map(|yes| if yes { "Yes" } else { "No" }),
+        "canceled",
+    );
+    answer.unwrap_or(false)
 }

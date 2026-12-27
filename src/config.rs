@@ -1,8 +1,14 @@
+use crate::db::Db;
+use crate::{Res, ui};
+use clap::Subcommand;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// ビューアーの既定のポート。開発サーバーがよく使う番号(3000, 8080 など)と、
+/// OS が自動で割り当てる範囲(Linux は 32768 から、macOS は 49152 から)を避けている。
+const DEFAULT_WEB_PORT: u16 = 28417;
+
 /// 設定値。DB に値がなければ組み込みの既定値を使う。
-/// キー: `editor`, `agent`, `agents.<name>.new`, `agents.<name>.resume`
 pub struct Config {
     /// key -> (value, 既定値かどうか)
     map: BTreeMap<String, (String, bool)>,
@@ -28,7 +34,6 @@ fn valid_agent_name(n: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// 設定できるキーか。
 pub fn validate_key(key: &str) -> Result<(), String> {
     let ok = match key {
         "editor" | "agent" | "lookup.roots" | "web.port" => true,
@@ -48,8 +53,21 @@ pub fn validate_key(key: &str) -> Result<(), String> {
     }
 }
 
+fn validate_value(key: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("Value is empty. Use `memm config unset` to reset".to_string());
+    }
+    if key == "web.port" && parse_port(value).is_none() {
+        return Err("web.port must be a number between 1 and 65535".to_string());
+    }
+    Ok(())
+}
+
+fn parse_port(value: &str) -> Option<u16> {
+    value.parse().ok().filter(|p| *p > 0)
+}
+
 impl Config {
-    /// 既定値に、DB の値(overrides)を重ねる。
     pub fn from_overrides(overrides: &[(String, String)]) -> Config {
         let mut map = BTreeMap::new();
         let mut put = |k: String, v: &str| {
@@ -58,7 +76,7 @@ impl Config {
         put("editor".into(), "web");
         put("agent".into(), "claude");
         put("lookup.roots".into(), "");
-        put("web.port".into(), "3000");
+        put("web.port".into(), &DEFAULT_WEB_PORT.to_string());
         for (name, new, resume) in BUILTIN_AGENTS {
             put(format!("agents.{name}.new"), new);
             put(format!("agents.{name}.resume"), resume);
@@ -74,13 +92,12 @@ impl Config {
     pub fn load() -> Result<Config, String> {
         let legacy = config_dir().join("config.toml");
         if legacy.exists() {
-            crate::ui::warn(&format!(
+            ui::warn(&format!(
                 "{} is no longer used. Use `memm config set` instead",
                 legacy.display()
             ));
         }
-        let db = crate::db::Db::open()?;
-        Ok(Config::from_overrides(&db.list_config()?))
+        Ok(Config::from_overrides(&Db::open()?.list_config()?))
     }
 
     /// (値, 既定値かどうか)
@@ -89,40 +106,34 @@ impl Config {
     }
 
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str, bool)> {
-        self.map.iter().map(|(k, (v, d))| (k.as_str(), v.as_str(), *d))
+        self.map
+            .iter()
+            .map(|(k, (v, d))| (k.as_str(), v.as_str(), *d))
+    }
+
+    /// 既定値のあるキーの値。
+    fn value(&self, key: &str) -> &str {
+        self.get(key).map_or("", |(v, _)| v)
     }
 
     pub fn editor(&self) -> &str {
-        self.get("editor").map(|(v, _)| v).unwrap_or("web")
+        self.value("editor")
     }
 
-    /// ビューアーのポート。数字でなければ 3000。
     pub fn web_port(&self) -> u16 {
-        self.get("web.port")
-            .and_then(|(v, _)| v.parse().ok())
-            .filter(|p| *p > 0)
-            .unwrap_or(3000)
+        parse_port(self.value("web.port")).unwrap_or(DEFAULT_WEB_PORT)
     }
 
-    /// lookupDirs の候補を探す場所。`lookup.roots` をカンマで区切ったもの。
     pub fn lookup_roots(&self) -> Vec<String> {
-        self.get("lookup.roots")
-            .map(|(v, _)| {
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+        let roots = self.value("lookup.roots").split(',').map(str::trim);
+        roots.filter(|s| !s.is_empty()).map(String::from).collect()
     }
 
     pub fn agent_name(&self) -> &str {
-        self.get("agent").map(|(v, _)| v).unwrap_or("claude")
+        self.value("agent")
     }
 
-    /// 現在のエージェントの起動コマンド。`field` は "new" か "resume"。
-    /// 使う方だけを要求する(new で起動するのに resume の設定は要らない)。
+    /// 起動コマンド。`field` は "new" か "resume"。使う方だけを要求する。
     pub fn agent_cmd(&self, field: &str) -> Result<String, String> {
         let name = self.agent_name();
         self.get(&format!("agents.{name}.{field}"))
@@ -133,25 +144,90 @@ impl Config {
     }
 }
 
+#[derive(Subcommand)]
+pub enum ConfigCmd {
+    /// List all settings
+    Ls,
+    /// Show a setting
+    Get { key: String },
+    /// Change a setting
+    Set { key: String, value: String },
+    /// Reset a setting to its default
+    Unset { key: String },
+}
+
+pub fn manage(cmd: ConfigCmd) -> Res {
+    match cmd {
+        ConfigCmd::Ls => {
+            let cfg = Config::load()?;
+            for (k, v, is_default) in cfg.entries() {
+                let tag = if is_default { "  (default)" } else { "" };
+                println!("{k} = {v}{tag}");
+            }
+        }
+        ConfigCmd::Get { key } => {
+            validate_key(&key)?;
+            let cfg = Config::load()?;
+            match cfg.get(&key) {
+                Some((v, _)) => println!("{v}"),
+                None => return Err(format!("'{key}' is not set")),
+            }
+        }
+        ConfigCmd::Set { key, value } => {
+            validate_key(&key)?;
+            let value = value.trim();
+            validate_value(&key, value)?;
+            Db::open()?.set_config(&key, value)?;
+            if key == "agent" {
+                let cfg = Config::load()?;
+                for field in ["new", "resume"] {
+                    if let Err(e) = cfg.agent_cmd(field) {
+                        ui::warn(&e);
+                    }
+                }
+            }
+            println!("{key} = {value}");
+        }
+        ConfigCmd::Unset { key } => {
+            validate_key(&key)?;
+            if Db::open()?.unset_config(&key)? {
+                println!("Reset '{key}' to default");
+            } else {
+                println!("'{key}' is already default");
+            }
+        }
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ov(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
     fn defaults() {
         let c = Config::from_overrides(&[]);
         assert_eq!(c.editor(), "web");
-        assert_eq!(c.web_port(), 3000);
+        assert_eq!(c.web_port(), DEFAULT_WEB_PORT);
         assert_eq!(c.agent_name(), "claude");
         assert_eq!(c.agent_cmd("new").unwrap(), "claude");
         assert_eq!(c.agent_cmd("resume").unwrap(), "claude -c");
         assert_eq!(c.get("editor"), Some(("web", true)));
-        assert_eq!(Config::from_overrides(&ov(&[("web.port", "8080")])).web_port(), 8080);
-        assert_eq!(Config::from_overrides(&ov(&[("web.port", "abc")])).web_port(), 3000);
+        assert_eq!(
+            Config::from_overrides(&ov(&[("web.port", "8080")])).web_port(),
+            8080
+        );
+        assert_eq!(
+            Config::from_overrides(&ov(&[("web.port", "abc")])).web_port(),
+            DEFAULT_WEB_PORT
+        );
     }
 
     #[test]
@@ -161,15 +237,22 @@ mod tests {
             ("agents.kiro.new", "kiro-cli chat --trust-all-tools"),
         ]));
         assert_eq!(c.get("agent"), Some(("kiro", false)));
-        assert_eq!(c.agent_cmd("new").unwrap(), "kiro-cli chat --trust-all-tools");
-        assert_eq!(c.agent_cmd("resume").unwrap(), "kiro-cli chat --resume"); // 既定値のまま
+        assert_eq!(
+            c.agent_cmd("new").unwrap(),
+            "kiro-cli chat --trust-all-tools"
+        );
+        assert_eq!(c.agent_cmd("resume").unwrap(), "kiro-cli chat --resume");
     }
 
     #[test]
     fn custom_agent_requires_only_the_command_in_use() {
         let c = Config::from_overrides(&ov(&[("agent", "foo"), ("agents.foo.new", "foo")]));
-        assert_eq!(c.agent_cmd("new").unwrap(), "foo"); // new だけで起動できる
-        assert!(c.agent_cmd("resume").unwrap_err().contains("agents.foo.resume"));
+        assert_eq!(c.agent_cmd("new").unwrap(), "foo");
+        assert!(
+            c.agent_cmd("resume")
+                .unwrap_err()
+                .contains("agents.foo.resume")
+        );
     }
 
     #[test]
@@ -181,10 +264,24 @@ mod tests {
 
     #[test]
     fn key_validation() {
-        for ok in ["editor", "agent", "agents.kiro.new", "agents.my-agent.resume", "lookup.roots"] {
+        for ok in [
+            "editor",
+            "agent",
+            "agents.kiro.new",
+            "agents.my-agent.resume",
+            "lookup.roots",
+        ] {
             assert!(validate_key(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "foo", "agents", "agents.new", "agents..new", "agents.a.b.new", "agents.kiro.run"] {
+        for bad in [
+            "",
+            "foo",
+            "agents",
+            "agents.new",
+            "agents..new",
+            "agents.a.b.new",
+            "agents.kiro.run",
+        ] {
             assert!(validate_key(bad).is_err(), "{bad}");
         }
     }

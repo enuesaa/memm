@@ -1,5 +1,4 @@
 //! プロジェクトの Markdown を読むためのビューアー。読み取り専用。
-//! エージェントが動いている間だけ、memm のプロセスの中で動く。
 //!
 //! 安全面:
 //! - 127.0.0.1 だけで待ち受ける(同じネットワークの他人から読まれない)
@@ -11,64 +10,57 @@ use pulldown_cmark::{Event, Options, Parser};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-const APP_JS: &str = r#"let last = null;
-async function tick() {
-  try {
-    const r = await fetch('/api/state', { cache: 'no-store' });
-    const t = await r.text();
-    if (last !== null && t !== last) location.reload();
-    last = t;
-  } catch (e) {}
-}
-tick();
-setInterval(tick, 2000);
-"#;
+const HTML: &str = "text/html; charset=utf-8";
+const TEXT: &str = "text/plain; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
 
-const CSS: &str = "
-:root{color-scheme:dark}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Hiragino Sans',sans-serif;background:#1e1f22;color:#d8d8d8;display:flex;min-height:100vh}
-nav{width:200px;flex-shrink:0;background:#18191b;border-right:1px solid #2e2f33;padding:16px 0}
-nav h1{font-size:14px;margin:0 16px 12px;color:#8a8a8a}
-nav a{display:block;padding:6px 16px;color:#c8c8c8;text-decoration:none;font-size:14px}
-nav a:hover{background:#25262a}
-nav a.cur{background:#2c2e33;color:#fff;font-weight:600}
-main{flex:1;max-width:860px;padding:24px 40px;line-height:1.7}
-h1,h2,h3,h4{color:#f0f0f0}
-a{color:#7aa2f7}
-hr{border:none;border-top:1px solid #333}
-blockquote{margin:0;padding-left:12px;border-left:3px solid #444;color:#a8a8a8}
-pre{background:#26272b;padding:12px;overflow-x:auto;border-radius:4px}
-pre.fm{background:#202124;color:#8a8a8a;font-size:12px;border:1px solid #2e2f33}
-code{font-family:ui-monospace,Menlo,monospace;font-size:.92em;background:#2a2b2f;padding:1px 4px;border-radius:3px}
-pre code{background:none;padding:0}
-table{border-collapse:collapse}td,th{border:1px solid #3a3b40;padding:4px 8px}th{background:#26272b}
-";
+/// (パス, 種類, 内容)。バイナリに埋め込み、外部からは読み込まない。
+const ASSETS: [(&str, &str, &str); 2] = [
+    ("/assets/page.css", CSS, include_str!("../assets/page.css")),
+    ("/assets/app.js", JS, include_str!("../assets/app.js")),
+];
 
-/// 1つの応答。テストできるように、ネットワークから切り離して組み立てる。
 #[derive(Debug)]
-pub struct Reply {
-    pub status: u16,
-    pub content_type: &'static str,
-    pub body: String,
-    pub location: Option<String>,
+struct Reply {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+    location: Option<String>,
 }
 
 impl Reply {
     fn ok(content_type: &'static str, body: String) -> Reply {
-        Reply { status: 200, content_type, body, location: None }
+        Reply {
+            status: 200,
+            content_type,
+            body,
+            location: None,
+        }
     }
     fn error(status: u16, msg: &str) -> Reply {
-        Reply { status, content_type: "text/plain; charset=utf-8", body: msg.to_string(), location: None }
+        Reply {
+            status,
+            content_type: TEXT,
+            body: msg.to_string(),
+            location: None,
+        }
     }
     fn redirect(to: String) -> Reply {
-        Reply { status: 302, content_type: "text/plain; charset=utf-8", body: String::new(), location: Some(to) }
+        Reply {
+            status: 302,
+            content_type: TEXT,
+            body: String::new(),
+            location: Some(to),
+        }
     }
 }
 
-/// サーバーを別スレッドで起動し、ブラウザで開く。使ったポートを返す。
-pub fn serve(dir: &Path, project: &str, port: u16) -> Result<u16, String> {
+/// サーバーを別スレッドで起動し、ブラウザで開く。ポートが使用中なら次の空きを使う。
+pub fn serve(dir: &Path, project: &str, port: u16) -> Result<(), String> {
     let mut last_err = String::new();
-    for p in port..port.saturating_add(20) {
+    let last = port.saturating_add(19);
+    for p in port..=last {
         match tiny_http::Server::http(("127.0.0.1", p)) {
             Ok(server) => {
                 let dir = dir.to_path_buf();
@@ -79,18 +71,24 @@ pub fn serve(dir: &Path, project: &str, port: u16) -> Result<u16, String> {
                     }
                 });
                 let url = format!("http://localhost:{p}/");
-                crate::ui::info(&format!("viewer     {url}"));
+                crate::ui::link("viewer", &url);
                 open_browser(&url);
-                return Ok(p);
+                return Ok(());
             }
             Err(e) => last_err = e.to_string(),
         }
     }
-    Err(format!("cannot start viewer (ports {port}-{} are in use): {last_err}", port.saturating_add(19)))
+    Err(format!(
+        "cannot start viewer (ports {port}-{last} are in use): {last_err}"
+    ))
 }
 
 fn open_browser(url: &str) {
-    let prog = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let prog = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
     let _ = std::process::Command::new(prog)
         .arg(url)
         .stdout(std::process::Stdio::null())
@@ -116,9 +114,12 @@ fn respond(rq: tiny_http::Request, dir: &Path, project: &str, port: u16) {
         header("Referrer-Policy", "no-referrer"),
         header(
             "Content-Security-Policy",
-            "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ),
-        reply.location.as_deref().and_then(|l| header("Location", l)),
+        reply
+            .location
+            .as_deref()
+            .and_then(|l| header("Location", l)),
     ];
     for h in headers.into_iter().flatten() {
         resp.add_header(h);
@@ -126,7 +127,14 @@ fn respond(rq: tiny_http::Request, dir: &Path, project: &str, port: u16) {
     let _ = rq.respond(resp);
 }
 
-pub fn route(is_get: bool, host: Option<&str>, url: &str, dir: &Path, project: &str, port: u16) -> Reply {
+fn route(
+    is_get: bool,
+    host: Option<&str>,
+    url: &str,
+    dir: &Path,
+    project: &str,
+    port: u16,
+) -> Reply {
     let allowed = [format!("localhost:{port}"), format!("127.0.0.1:{port}")];
     if !host.is_some_and(|h| allowed.iter().any(|a| a == h)) {
         return Reply::error(403, "forbidden");
@@ -135,40 +143,49 @@ pub fn route(is_get: bool, host: Option<&str>, url: &str, dir: &Path, project: &
         return Reply::error(405, "method not allowed");
     }
     let path = url.split(['?', '#']).next().unwrap_or("");
+    if let Some((_, kind, body)) = ASSETS.iter().find(|(p, _, _)| *p == path) {
+        return Reply::ok(kind, body.to_string());
+    }
     let files = md_files(dir);
     match path {
         "/" => match files.first() {
             Some((name, _)) => Reply::redirect(format!("/view/{}", percent_encode(name))),
-            None => Reply::ok("text/html; charset=utf-8", page(project, &files, None, "<p>Markdown がありません</p>")),
+            None => Reply::ok(
+                HTML,
+                page(project, &files, None, "<p>Markdown がありません</p>"),
+            ),
         },
-        "/app.js" => Reply::ok("text/javascript; charset=utf-8", APP_JS.to_string()),
         "/api/state" => Reply::ok("application/json", state_json(&files)),
-        _ => {
-            let Some(enc) = path.strip_prefix("/view/") else {
-                return Reply::error(404, "not found");
-            };
-            let Some(name) = percent_decode(enc) else {
-                return Reply::error(400, "bad request");
-            };
-            // 一覧にある名前だけを開く。`..` や `/` を含む名前は一覧に出ないので、ここで弾かれる
-            if !files.iter().any(|(n, _)| *n == name) {
-                return Reply::error(404, "not found");
-            }
-            match std::fs::read_to_string(dir.join(&name)) {
-                Ok(text) => Reply::ok(
-                    "text/html; charset=utf-8",
-                    page(project, &files, Some(&name), &render_markdown(&text)),
-                ),
-                Err(_) => Reply::error(404, "not found"),
-            }
-        }
+        _ => match path.strip_prefix("/view/") {
+            Some(encoded) => view(encoded, &files, dir, project),
+            None => Reply::error(404, "not found"),
+        },
+    }
+}
+
+fn view(encoded: &str, files: &[(String, u128)], dir: &Path, project: &str) -> Reply {
+    let Some(name) = percent_decode(encoded) else {
+        return Reply::error(400, "bad request");
+    };
+    // 一覧にある名前だけを開く。`..` や `/` を含む名前は一覧に出ないので、ここで弾かれる
+    if !files.iter().any(|(n, _)| *n == name) {
+        return Reply::error(404, "not found");
+    }
+    match std::fs::read_to_string(dir.join(&name)) {
+        Ok(text) => Reply::ok(
+            HTML,
+            page(project, files, Some(&name), &render_markdown(&text)),
+        ),
+        Err(_) => Reply::error(404, "not found"),
     }
 }
 
 /// プロジェクト直下の .md(通常のファイルだけ。シンボリックリンクは除く)。
 /// README, RESULTS, NOTES を先に、残りは名前順。
 fn md_files(dir: &Path) -> Vec<(String, u128)> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
     let mut files: Vec<(String, u128)> = rd
         .flatten()
         .filter_map(|e| {
@@ -211,29 +228,44 @@ fn page(project: &str, files: &[(String, u128)], current: Option<&str>, content:
     let nav: String = files
         .iter()
         .map(|(n, _)| {
-            let cls = if Some(n.as_str()) == current { " class=\"cur\"" } else { "" };
-            format!("<a href=\"/view/{}\"{cls}>{}</a>", percent_encode(n), html_escape(n))
+            let cls = if Some(n.as_str()) == current {
+                " class=\"cur\""
+            } else {
+                ""
+            };
+            let shown = &n[..n.len() - ".md".len()];
+            format!(
+                "<a href=\"/view/{}\"{cls}>{}</a>",
+                percent_encode(n),
+                html_escape(shown)
+            )
         })
         .collect();
     let title = match current {
         Some(c) => format!("{} - {}", html_escape(c), html_escape(project)),
         None => html_escape(project),
     };
+    let head: String = ASSETS
+        .iter()
+        .map(|(path, kind, _)| match *kind {
+            CSS => format!("<link rel=\"stylesheet\" href=\"{path}\">"),
+            _ => format!("<script defer src=\"{path}\"></script>"),
+        })
+        .collect();
     format!(
-        "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>{title}</title><style>{CSS}</style></head>\
-         <body><nav><h1>{}</h1>{nav}</nav><main>{content}</main><script src=\"/app.js\"></script></body></html>",
-        html_escape(project)
+        "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>{title}</title>{head}</head>\
+         <body><nav>{nav}</nav><main>{content}</main></body></html>"
     )
 }
 
-/// frontmatter は小さく表示し、本文を Markdown として描画する。生の HTML は文字として出す。
-pub fn render_markdown(text: &str) -> String {
-    let (fm, body) = split_frontmatter(text);
+fn render_markdown(text: &str) -> String {
+    let (fm, body) = crate::frontmatter::split(text);
     let mut out = String::new();
     if let Some(fm) = fm {
-        out.push_str("<pre class=\"fm\">");
-        out.push_str(&html_escape(fm));
-        out.push_str("</pre>");
+        out.push_str(&format!(
+            "<pre class=\"fm\"><code>{}</code></pre>",
+            html_escape(fm)
+        ));
     }
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(body, opts).map(|ev| match ev {
@@ -242,20 +274,6 @@ pub fn render_markdown(text: &str) -> String {
     });
     pulldown_cmark::html::push_html(&mut out, parser);
     out
-}
-
-fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
-    let Some(rest) = text.strip_prefix("---\n") else {
-        return (None, text);
-    };
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        if line.trim_end() == "---" {
-            return (Some(&rest[..offset]), &rest[offset + line.len()..]);
-        }
-        offset += line.len();
-    }
-    (None, text)
 }
 
 fn html_escape(s: &str) -> String {
@@ -328,7 +346,11 @@ mod tests {
         let d = std::env::temp_dir().join(format!("memm-web-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("README.md"), "---\nlookupDirs: []\n---\n\n# p\n\n指示です\n").unwrap();
+        fs::write(
+            d.join("README.md"),
+            "---\nlookupDirs: []\n---\n\n# p\n\n指示です\n",
+        )
+        .unwrap();
         fs::write(d.join("NOTES.md"), "# NOTES\n<script>alert(1)</script>\n").unwrap();
         fs::write(d.join("メモ.md"), "日本語\n").unwrap();
         fs::write(d.join("secret.txt"), "no").unwrap();
@@ -342,10 +364,19 @@ mod tests {
     #[test]
     fn rejects_foreign_host_and_non_get() {
         let d = project_dir("host");
-        assert_eq!(route(true, Some("evil.example:3000"), "/api/state", &d, "p", PORT).status, 403);
+        assert_eq!(
+            route(true, Some("evil.example:3000"), "/api/state", &d, "p", PORT).status,
+            403
+        );
         assert_eq!(route(true, None, "/", &d, "p", PORT).status, 403);
-        assert_eq!(route(true, Some("localhost:3001"), "/", &d, "p", PORT).status, 403);
-        assert_eq!(route(true, Some("127.0.0.1:3000"), "/api/state", &d, "p", PORT).status, 200);
+        assert_eq!(
+            route(true, Some("localhost:3001"), "/", &d, "p", PORT).status,
+            403
+        );
+        assert_eq!(
+            route(true, Some("127.0.0.1:3000"), "/api/state", &d, "p", PORT).status,
+            200
+        );
         assert_eq!(route(false, HOST, "/", &d, "p", PORT).status, 405);
         let _ = fs::remove_dir_all(&d);
     }
@@ -369,7 +400,6 @@ mod tests {
         assert_eq!(get(&d, "/view/%2e%2e%2fREADME.md").status, 404);
         assert_eq!(get(&d, "/view/%zz").status, 400);
         assert_eq!(get(&d, "/other").status, 404);
-        // 日本語のファイル名
         let r = get(&d, &format!("/view/{}", percent_encode("メモ.md")));
         assert_eq!(r.status, 200);
         assert!(r.body.contains("日本語"));
@@ -380,12 +410,27 @@ mod tests {
     #[test]
     fn symlinks_are_not_served() {
         let d = project_dir("link");
-        let outside = d.join("..").join(format!("memm-web-outside-{}.md", std::process::id()));
+        let outside = d
+            .join("..")
+            .join(format!("memm-web-outside-{}.md", std::process::id()));
         fs::write(&outside, "外のファイル").unwrap();
         std::os::unix::fs::symlink(&outside, d.join("link.md")).unwrap();
         assert_eq!(get(&d, "/view/link.md").status, 404);
         assert!(!get(&d, "/api/state").body.contains("link.md"));
         let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn assets_are_served_and_linked() {
+        let d = project_dir("assets");
+        let page = get(&d, "/view/README.md").body;
+        for (path, kind, _) in ASSETS {
+            let r = get(&d, path);
+            assert_eq!((r.status, r.content_type), (200, kind));
+            assert!(page.contains(path));
+        }
+        assert_eq!(get(&d, "/assets/nope.js").status, 404);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -401,10 +446,9 @@ mod tests {
     #[test]
     fn renders_frontmatter_and_body() {
         let html = render_markdown("---\nlookupDirs: []\n---\n\n# p\n\n本文 **太字**\n");
-        assert!(html.starts_with("<pre class=\"fm\">lookupDirs: []\n</pre>"));
+        assert!(html.starts_with("<pre class=\"fm\"><code>lookupDirs: []\n</code></pre>"));
         assert!(html.contains("<h1>p</h1>"));
         assert!(html.contains("<strong>太字</strong>"));
-        // frontmatter がない / 閉じていない
         assert!(render_markdown("# a\n").contains("<h1>a</h1>"));
         assert!(!render_markdown("---\nfoo\n").contains("class=\"fm\""));
     }
@@ -424,8 +468,14 @@ mod tests {
 
     #[test]
     fn escaping_helpers() {
-        assert_eq!(percent_decode(&percent_encode("メモ a/b.md")).as_deref(), Some("メモ a/b.md"));
-        assert_eq!(html_escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+        assert_eq!(
+            percent_decode(&percent_encode("メモ a/b.md")).as_deref(),
+            Some("メモ a/b.md")
+        );
+        assert_eq!(
+            html_escape("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
         assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\u000a");
     }
 }
