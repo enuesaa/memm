@@ -12,3 +12,5 @@ serde_yaml = "0.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
 unicode-width = "0.2"
 console = "0.15"
+tiny_http = "0.12"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

@@ -31,7 +31,7 @@ fn valid_agent_name(n: &str) -> bool {
 /// 設定できるキーか。
 pub fn validate_key(key: &str) -> Result<(), String> {
     let ok = match key {
-        "editor" | "agent" | "lookup.roots" => true,
+        "editor" | "agent" | "lookup.roots" | "web.port" => true,
         _ => key
             .strip_prefix("agents.")
             .and_then(|r| r.rsplit_once('.'))
@@ -43,7 +43,7 @@ pub fn validate_key(key: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Unknown key '{key}'. Keys: editor, agent, agents.<name>.new, agents.<name>.resume, lookup.roots"
+            "Unknown key '{key}'. Keys: editor, agent, agents.<name>.new, agents.<name>.resume, lookup.roots, web.port"
         ))
     }
 }
@@ -55,9 +55,10 @@ impl Config {
         let mut put = |k: String, v: &str| {
             map.insert(k, (v.to_string(), true));
         };
-        put("editor".into(), "code");
+        put("editor".into(), "web");
         put("agent".into(), "claude");
         put("lookup.roots".into(), "");
+        put("web.port".into(), "3000");
         for (name, new, resume) in BUILTIN_AGENTS {
             put(format!("agents.{name}.new"), new);
             put(format!("agents.{name}.resume"), resume);
@@ -92,7 +93,15 @@ impl Config {
     }
 
     pub fn editor(&self) -> &str {
-        self.get("editor").map(|(v, _)| v).unwrap_or("code")
+        self.get("editor").map(|(v, _)| v).unwrap_or("web")
+    }
+
+    /// ビューアーのポート。数字でなければ 3000。
+    pub fn web_port(&self) -> u16 {
+        self.get("web.port")
+            .and_then(|(v, _)| v.parse().ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(3000)
     }
 
     /// lookupDirs の候補を探す場所。`lookup.roots` をカンマで区切ったもの。
@@ -135,11 +144,14 @@ mod tests {
     #[test]
     fn defaults() {
         let c = Config::from_overrides(&[]);
-        assert_eq!(c.editor(), "code");
+        assert_eq!(c.editor(), "web");
+        assert_eq!(c.web_port(), 3000);
         assert_eq!(c.agent_name(), "claude");
         assert_eq!(c.agent_cmd("new").unwrap(), "claude");
         assert_eq!(c.agent_cmd("resume").unwrap(), "claude -c");
-        assert_eq!(c.get("editor"), Some(("code", true)));
+        assert_eq!(c.get("editor"), Some(("web", true)));
+        assert_eq!(Config::from_overrides(&ov(&[("web.port", "8080")])).web_port(), 8080);
+        assert_eq!(Config::from_overrides(&ov(&[("web.port", "abc")])).web_port(), 3000);
     }
 
     #[test]

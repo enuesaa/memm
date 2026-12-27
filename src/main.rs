@@ -3,6 +3,7 @@ mod db;
 mod launch;
 mod project;
 mod ui;
+mod web;
 
 use clap::{Parser, Subcommand};
 use std::process::exit;
@@ -308,6 +309,9 @@ fn cmd_config(cmd: ConfigCmd) -> Res {
             config::validate_key(&key)?;
             if value.trim().is_empty() {
                 return Err("Value is empty. Use `memm config unset` to reset".to_string());
+            }
+            if key == "web.port" && !value.trim().parse::<u16>().is_ok_and(|p| p > 0) {
+                return Err("web.port must be a number between 1 and 65535".to_string());
             }
             let db = db::Db::open()?;
             db.set_config(&key, value.trim())?;

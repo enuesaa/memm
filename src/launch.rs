@@ -33,7 +33,14 @@ fn run(cmdline: &str, extra: Option<&str>, dir: &Path, project: &str) -> Result<
     cmd.status().map_err(|e| format!("Failed to run '{prog}': {e}"))
 }
 
+/// プロジェクトを開く。`editor` が `web` ならビューアー(このプロセスの中で動く)、それ以外はそのコマンドで開く。
 pub fn open_editor(cfg: &Config, dir: &Path, project: &str) {
+    if cfg.editor() == "web" {
+        if let Err(e) = crate::web::serve(dir, project, cfg.web_port()) {
+            eprintln!("warning: {e}");
+        }
+        return;
+    }
     let cmdline = format!("{} .", cfg.editor());
     if let Err(e) = run(&cmdline, None, dir, project) {
         eprintln!("warning: {e}");
