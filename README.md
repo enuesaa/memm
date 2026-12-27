@@ -28,6 +28,7 @@ Claude Code / Codex / kiro-cli など、コーディングエージェントを�
 | `memm r` / `memm resume` | 再開用の一覧(create new なし) |
 | `memm r <name>` / `memm resume <name>` | 名前を指定して直接再開 |
 | `memm n` / `memm new` | 新規作成。名前、lookupDirs の選択、聞き取り、本番の起動の順に進む(引数は取らない) |
+| `memm prune` | 一覧から複数選んで、プロジェクトを削除する。Space で選択、Enter で確定(何も選ばなければカーソルの1つ)。削除の前に確認する |
 | `memm :<action>` | action を実行(例: `memm :review`) |
 | `memm :` | action の一覧 |
 | `memm action add <name>` | action を追加。`$EDITOR` で書く |

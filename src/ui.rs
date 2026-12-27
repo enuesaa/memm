@@ -31,6 +31,9 @@ pub fn init() {
         .with_help_message(StyleSheet::new().with_fg(dim))
         .with_answer(StyleSheet::new().with_fg(accent))
         .with_canceled_prompt_indicator(Styled::new("canceled").with_fg(dim));
+    // 「name」「instruction」などのラベルは灰色にして、入力した値(強調色)を目立たせる
+    let mut cfg = cfg;
+    cfg.prompt = StyleSheet::new().with_fg(Color::Grey);
     inquire::set_global_render_config(cfg);
 }
 
@@ -42,9 +45,9 @@ fn amber(s: &str) -> String {
     s.with(C::Rgb { r: 0xE5, g: 0xC0, b: 0x7B }).to_string()
 }
 
-/// 区切りの見出し。前に空行を入れる。
+/// 区切りの見出し。空行は入れない(`memm` の一覧の前だけが例外)。
 pub fn step(msg: &str) {
-    eprintln!("\n{} {}", amber("◆"), style(msg).bold());
+    eprintln!("{} {}", amber("◆"), style(msg).bold());
 }
 
 /// 補足。見出しの下に字下げして薄く出す。
@@ -57,7 +60,7 @@ pub fn warn(msg: &str) {
 }
 
 pub fn error(msg: &str) {
-    eprintln!("\n{} {}", style("error").red().bold(), msg);
+    eprintln!("{} {}", style("error").red().bold(), msg);
 }
 
 // ---- 一覧の組み立て ----
@@ -110,15 +113,11 @@ pub fn select(with_create: bool) -> Option<Choice> {
         warn("No projects yet. Create one with `memm new`");
         return None;
     }
-    let items: Vec<picker::Item> = projects
-        .iter()
-        .map(|n| picker::Item {
-            name: n.clone(),
-            time: relative_time(project::last_used(n)),
-            body: project::body_line(n).unwrap_or_default(),
-        })
-        .collect();
-    eprintln!();
+    let items = to_items(&projects);
+    // 空行は `memm`(create new 付きの一覧)の前だけ。サブコマンドでは入れない
+    if with_create {
+        eprintln!();
+    }
     let picked = picker::pick(&items, with_create)?;
     match picked {
         picker::Picked::Item(i) => {
@@ -129,7 +128,33 @@ pub fn select(with_create: bool) -> Option<Choice> {
             answered("create new");
             Some(Choice::Create)
         }
+        picker::Picked::Many(_) => None,
     }
+}
+
+/// プロジェクトを複数選ばせる。None はキャンセル。
+pub fn select_many() -> Option<Vec<String>> {
+    let projects = project::list();
+    if projects.is_empty() {
+        warn("No projects");
+        return None;
+    }
+    let items = to_items(&projects);
+    let picked = picker::pick_many(&items, None, true)?;
+    let names: Vec<String> = picked.into_iter().map(|i| projects[i].clone()).collect();
+    answered(&names.join(", "));
+    Some(names)
+}
+
+fn to_items(projects: &[String]) -> Vec<picker::Item> {
+    projects
+        .iter()
+        .map(|n| picker::Item {
+            name: n.clone(),
+            time: relative_time(project::last_used(n)),
+            body: project::body_line(n).unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// 選んだ結果を1行で残す(inquire の回答済みの表示と揃える)。
@@ -138,7 +163,6 @@ fn answered(s: &str) {
 }
 
 pub fn ask_name() -> Option<String> {
-    eprintln!();
     inquire::Text::new("name")
         .with_placeholder("my-project")
         .with_validator(|s: &str| {
@@ -160,6 +184,7 @@ pub fn ask_name() -> Option<String> {
 }
 
 /// lookupDirs を複数選択させる。候補がなければ空で返す。None はキャンセル。
+/// 一覧は picker(prune と同じ)。何も選ばずに Enter で、lookupDirs なしで確定する。
 pub fn select_lookup_dirs(roots: &[String]) -> Option<Vec<String>> {
     let candidates = project::lookup_candidates(roots);
     if candidates.is_empty() {
@@ -168,17 +193,19 @@ pub fn select_lookup_dirs(roots: &[String]) -> Option<Vec<String>> {
         }
         return Some(vec![]);
     }
-    eprintln!();
-    inquire::MultiSelect::new("lookupDirs", candidates)
-        .with_page_size(15)
-        .prompt_skippable()
-        .ok()
-        .flatten()
+    let items: Vec<picker::Item> = candidates
+        .iter()
+        .map(|c| picker::Item { name: c.clone(), time: String::new(), body: String::new() })
+        .collect();
+    let picked = picker::pick_many(&items, Some("lookupDirs"), false)?;
+    let dirs: Vec<String> = picked.into_iter().map(|i| candidates[i].clone()).collect();
+    let shown = if dirs.is_empty() { "none".to_string() } else { dirs.join(", ") };
+    eprintln!("{} {} {}", style("◇").dim(), style("lookupDirs").color256(250), amber(&shown));
+    Some(dirs)
 }
 
 /// 最初の指示を聞く。空でもよい。None はキャンセル。
 pub fn ask_first_prompt() -> Option<String> {
-    eprintln!();
     inquire::Text::new("instruction")
         .with_placeholder("empty to skip")
         .prompt_skippable()
@@ -187,7 +214,6 @@ pub fn ask_first_prompt() -> Option<String> {
 }
 
 pub fn confirm(msg: &str) -> bool {
-    eprintln!();
     inquire::Confirm::new(msg)
         .with_default(false)
         .prompt_skippable()

@@ -31,18 +31,39 @@ pub struct Item {
 pub enum Picked {
     Item(usize),
     Create,
+    /// 複数選択の結果(項目の位置、昇順)
+    Many(Vec<usize>),
 }
 
-/// 選ばせる。キャンセルか、端末でない場合は None。
-pub fn pick(items: &[Item], with_create: bool) -> Option<Picked> {
+fn page_for(items: &[Item]) -> usize {
     let (_, rows) = terminal::size().unwrap_or((80, 24));
-    let page = items
+    items
         .len()
         .min(MAX_PAGE)
         .min((rows as usize).saturating_sub(5))
-        .max(1);
-    let mut st = State::new(items, with_create, page);
+        .max(1)
+}
 
+/// 1つ選ばせる。キャンセルか、端末でない場合は None。
+pub fn pick(items: &[Item], with_create: bool) -> Option<Picked> {
+    run(State::new(items, with_create, page_for(items)))
+}
+
+/// 複数選ばせる。Space で選択を切り替え、Enter で確定。← → は使わない(全選択・全解除はしない)。
+/// `enter_takes_cursor` なら、何も選ばずに Enter を押したときにカーソルの1つを選んだことにする。
+/// false なら、何も選ばない(空)で確定する。
+pub fn pick_many(items: &[Item], title: Option<&str>, enter_takes_cursor: bool) -> Option<Vec<usize>> {
+    let mut st = State::new(items, false, page_for(items));
+    st.multi = true;
+    st.title = title.map(String::from);
+    st.enter_takes_cursor = enter_takes_cursor;
+    match run(st)? {
+        Picked::Many(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn run(mut st: State) -> Option<Picked> {
     let raw = RawMode::enable().ok()?;
     let backend = CrosstermBackend::new(std::io::stderr());
     let mut term = Terminal::with_options(
@@ -104,16 +125,35 @@ struct State<'a> {
     cursor: usize,
     /// 項目の表示を始める位置(スクロール)
     offset: usize,
+    /// 複数選択か
+    multi: bool,
+    /// 複数選択で選んだ項目の位置
+    checked: std::collections::BTreeSet<usize>,
+    /// 複数選択で、何も選ばずに Enter を押したらカーソルの1つを選ぶか(false なら空で確定)
+    enter_takes_cursor: bool,
+    /// 一覧の上に出す見出し
+    title: Option<String>,
 }
 
 impl<'a> State<'a> {
     fn new(items: &'a [Item], with_create: bool, page: usize) -> State<'a> {
-        State { items, with_create, page, query: String::new(), cursor: 0, offset: 0 }
+        State {
+            items,
+            with_create,
+            page,
+            query: String::new(),
+            cursor: 0,
+            offset: 0,
+            multi: false,
+            checked: Default::default(),
+            enter_takes_cursor: true,
+            title: None,
+        }
     }
 
-    /// 項目の行 + 状態の行(create new の上の空行を兼ねる)+ create new + 入力欄
+    /// 見出し(任意)+ 項目の行 + 状態の行(create new の上の空行を兼ねる)+ create new + 入力欄
     fn height(&self) -> usize {
-        self.page + 1 + usize::from(self.with_create) + 1
+        usize::from(self.title.is_some()) + self.page + 1 + usize::from(self.with_create) + 1
     }
 
     fn filtered(&self) -> Vec<usize> {
@@ -174,6 +214,21 @@ impl<'a> State<'a> {
             KeyCode::Char('n') if ctrl => self.move_by(1),
             KeyCode::Up => self.move_by(-1),
             KeyCode::Down | KeyCode::Tab => self.move_by(1),
+            KeyCode::Char(' ') if self.multi => {
+                if let Some(Picked::Item(i)) = self.current() {
+                    if !self.checked.remove(&i) {
+                        self.checked.insert(i);
+                    }
+                }
+            }
+            KeyCode::Enter if self.multi => {
+                if !self.checked.is_empty() || !self.enter_takes_cursor {
+                    return Some(Some(Picked::Many(self.checked.iter().copied().collect())));
+                }
+                if let Some(Picked::Item(i)) = self.current() {
+                    return Some(Some(Picked::Many(vec![i])));
+                }
+            }
             KeyCode::Enter => {
                 if let Some(p) = self.current() {
                     return Some(Some(p));
@@ -202,40 +257,71 @@ impl<'a> State<'a> {
     fn lines(&self, width: u16) -> Vec<Line<'static>> {
         let f = self.filtered();
         let name_w = self.items.iter().map(|i| i.name.width()).max().unwrap_or(0);
-        // 折り返すと表示が崩れるので、本文は必ず幅に収める
-        let body_w = (width as usize).saturating_sub(2 + name_w + GAP.len() * 2 + TIME_W + 1);
+        // 時刻や本文がない一覧(lookupDirs など)では、その列を出さない
+        let show_time = self.items.iter().any(|i| !i.time.is_empty());
+        let show_body = self.items.iter().any(|i| !i.body.is_empty());
+        let mark_w = if self.multi { 2 } else { 0 };
+        let width = width as usize;
+        // 折り返すと表示が崩れるので、どの列も必ず幅に収める
+        let name_max = width.saturating_sub(2 + mark_w + 1);
+        let body_w = width.saturating_sub(2 + mark_w + name_w + GAP.len() * 2 + TIME_W + 1);
         let dim = Style::new().fg(Color::DarkGray);
         let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
 
         let mut out: Vec<Line<'static>> = Vec::new();
+        if let Some(title) = &self.title {
+            out.push(Line::from(vec![
+                Span::styled("◆ ", Style::new().fg(ACCENT)),
+                Span::styled(title.clone(), Style::new().fg(Color::Gray)),
+            ]));
+        }
         for (pos, &i) in f.iter().enumerate().skip(self.offset).take(self.page) {
             let it = &self.items[i];
             let sel = pos == self.cursor;
-            out.push(Line::from(vec![
+            let mark = match (self.multi, self.checked.contains(&i)) {
+                (false, _) => Span::raw(""),
+                (true, true) => Span::styled("◉ ", Style::new().fg(ACCENT)),
+                (true, false) => Span::styled("◯ ", dim),
+            };
+            let name = if show_time || show_body {
+                pad(&it.name, name_w)
+            } else {
+                truncate_width(&it.name, name_max)
+            };
+            let mut spans = vec![
                 if sel { Span::styled("❯ ", accent) } else { Span::raw("  ") },
-                Span::styled(
-                    pad(&it.name, name_w),
-                    if sel { accent } else { Style::new().add_modifier(Modifier::BOLD) },
-                ),
-                Span::raw(GAP),
-                Span::styled(pad(&it.time, TIME_W), if sel { Style::new().fg(ACCENT) } else { dim }),
-                Span::raw(GAP),
-                Span::styled(
+                mark,
+                Span::styled(name, if sel { accent } else { Style::new().add_modifier(Modifier::BOLD) }),
+            ];
+            if show_time {
+                spans.push(Span::raw(GAP));
+                spans.push(Span::styled(
+                    pad(&it.time, TIME_W),
+                    if sel { Style::new().fg(ACCENT) } else { dim },
+                ));
+            }
+            if show_body {
+                spans.push(Span::raw(GAP));
+                spans.push(Span::styled(
                     truncate_width(it.body.trim(), body_w),
                     if sel { Style::new().fg(ACCENT) } else { Style::new().fg(Color::Gray) },
-                ),
-            ]));
+                ));
+            }
+            out.push(Line::from(spans));
         }
 
         // 状態の行。create new の上の空行を兼ねる
         let hidden = f.len().saturating_sub(self.offset + self.page);
-        let status = if f.is_empty() && !self.query.is_empty() {
-            "  no match".to_string()
+        let mut parts: Vec<String> = Vec::new();
+        if f.is_empty() && !self.query.is_empty() {
+            parts.push("no match".to_string());
         } else if hidden > 0 {
-            format!("  ↓ {hidden} more")
-        } else {
-            String::new()
-        };
+            parts.push(format!("↓ {hidden} more"));
+        }
+        if self.multi && !self.checked.is_empty() {
+            parts.push(format!("{} selected", self.checked.len()));
+        }
+        let status = if parts.is_empty() { String::new() } else { format!("  {}", parts.join(" · ")) };
         out.push(Line::styled(status, dim));
 
         if self.with_create {
@@ -260,6 +346,89 @@ impl<'a> State<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_select_toggles_and_returns_sorted() {
+        let it = items();
+        let mut st = State::new(&it, false, 10);
+        st.multi = true;
+        key(&mut st, KeyCode::Down);
+        key(&mut st, KeyCode::Down);
+        key(&mut st, KeyCode::Char(' ')); // gamma
+        key(&mut st, KeyCode::Up);
+        key(&mut st, KeyCode::Up);
+        key(&mut st, KeyCode::Char(' ')); // alpha
+        key(&mut st, KeyCode::Down);
+        key(&mut st, KeyCode::Char(' ')); // beta
+        key(&mut st, KeyCode::Char(' ')); // beta を外す
+        assert!(st.query.is_empty(), "Space は絞り込みに入らない");
+        assert!(st.lines(80)[3].to_string().contains("2 selected"));
+        assert_eq!(key(&mut st, KeyCode::Enter), Some(Some(Picked::Many(vec![0, 2]))));
+    }
+
+    #[test]
+    fn multi_enter_without_checks_takes_cursor() {
+        let it = items();
+        let mut st = State::new(&it, false, 10);
+        st.multi = true;
+        key(&mut st, KeyCode::Down);
+        assert_eq!(key(&mut st, KeyCode::Enter), Some(Some(Picked::Many(vec![1]))));
+        // 絞り込みで何も当たらなければ、Enter では何も起きない
+        let mut st = State::new(&it, false, 10);
+        st.multi = true;
+        key(&mut st, KeyCode::Char('z'));
+        assert_eq!(key(&mut st, KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn multi_enter_without_checks_can_confirm_empty() {
+        let it = items();
+        let mut st = State::new(&it, false, 10);
+        st.multi = true;
+        st.enter_takes_cursor = false;
+        key(&mut st, KeyCode::Down);
+        assert_eq!(key(&mut st, KeyCode::Enter), Some(Some(Picked::Many(vec![]))));
+    }
+
+    #[test]
+    fn arrows_left_right_do_nothing_in_multi() {
+        let it = items();
+        let mut st = State::new(&it, false, 10);
+        st.multi = true;
+        key(&mut st, KeyCode::Right);
+        assert!(st.checked.is_empty());
+        key(&mut st, KeyCode::Char(' '));
+        key(&mut st, KeyCode::Left);
+        assert_eq!(st.checked.len(), 1);
+    }
+
+    #[test]
+    fn title_and_name_only_layout() {
+        let it: Vec<Item> = ["~/repos/a", "~/repos/very-long-directory-name-that-overflows"]
+            .iter()
+            .map(|n| Item { name: n.to_string(), time: String::new(), body: String::new() })
+            .collect();
+        let mut st = State::new(&it, false, 10);
+        st.multi = true;
+        st.title = Some("lookupDirs".into());
+        let lines = st.lines(30);
+        assert_eq!(lines[0].to_string(), "◆ lookupDirs");
+        assert!(lines[1].to_string().ends_with("~/repos/a"), "時刻と本文の列がないので末尾に空白が残らない");
+        for l in &lines {
+            assert!(l.width() <= 30, "{}", l);
+        }
+        assert!(lines.len() <= st.height());
+    }
+
+    #[test]
+    fn multi_lines_fit_width() {
+        let it = items();
+        let mut st = State::new(&it, false, 10);
+        st.multi = true;
+        for l in st.lines(50) {
+            assert!(l.width() <= 50, "{}", l);
+        }
+    }
 
     fn items() -> Vec<Item> {
         ["alpha", "beta", "gamma"]

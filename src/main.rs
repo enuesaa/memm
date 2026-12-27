@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use std::process::exit;
 
 #[derive(Parser)]
-#[command(about = "Project workspace manager for coding agents")]
+#[command(about = "Project workspace manager for coding agents", disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -24,10 +24,8 @@ enum Cmd {
     /// Resume a project
     #[command(visible_alias = "r")]
     Resume { name: Option<String> },
-    /// List all projects
-    Ls,
-    /// Remove a project
-    Rm { name: String },
+    /// Remove projects (pick from the list)
+    Prune,
     /// Manage actions
     Action {
         #[command(subcommand)]
@@ -81,8 +79,7 @@ fn main() {
         None => cmd_default(),
         Some(Cmd::New) => cmd_new(),
         Some(Cmd::Resume { name }) => cmd_resume(name),
-        Some(Cmd::Ls) => cmd_ls(),
-        Some(Cmd::Rm { name }) => cmd_rm(&name),
+        Some(Cmd::Prune) => cmd_prune(),
         Some(Cmd::Action { command }) => cmd_action(command),
         Some(Cmd::Config { command }) => cmd_config(command),
         Some(Cmd::External(args)) => cmd_external(&args),
@@ -177,28 +174,35 @@ fn resume_project(name: &str) -> Res {
     launch::resume(&cfg, &dir, name)
 }
 
-fn cmd_ls() -> Res {
-    let projects = project::list();
-    if projects.is_empty() {
-        println!("No projects.");
+fn cmd_prune() -> Res {
+    let Some(names) = ui::select_many() else {
+        return Ok(0);
+    };
+    if names.is_empty() {
+        return Ok(0);
     }
-    for name in &projects {
-        println!("{name}");
+    let msg = match names.as_slice() {
+        [one] => format!("Remove {one}? This cannot be undone"),
+        many => format!("Remove {} projects? This cannot be undone", many.len()),
+    };
+    if !ui::confirm(&msg) {
+        return Ok(0);
     }
-    Ok(0)
-}
-
-fn cmd_rm(name: &str) -> Res {
-    project::validate_name(name)?;
-    let dir = project::dir(name);
-    if !dir.exists() {
-        return Err(format!("Project '{name}' does not exist"));
+    let mut failed = 0;
+    for name in &names {
+        // 一覧から選んだ名前だけ。`~/.memm/` の直下以外は消さない
+        if name.is_empty() || name.contains('/') || name.starts_with('.') {
+            continue;
+        }
+        match std::fs::remove_dir_all(project::dir(name)) {
+            Ok(()) => ui::info(&format!("removed {name}")),
+            Err(e) => {
+                ui::warn(&format!("cannot remove {name}: {e}"));
+                failed += 1;
+            }
+        }
     }
-    if ui::confirm(&format!("Remove '{name}'? ({})", dir.display())) {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("Failed to remove: {e}"))?;
-        println!("Removed '{name}'");
-    }
-    Ok(0)
+    Ok(if failed > 0 { 1 } else { 0 })
 }
 
 fn print_actions(db: &db::Db) -> Res {
