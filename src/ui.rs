@@ -14,10 +14,12 @@ pub enum Choice {
 }
 
 /// プロンプトの見た目を決める。main の最初に1回だけ呼ぶ。
+/// 色は picker と同じ3段階。端末の「灰色」は白に近く描かれることがあるので、すべて RGB で指定する。
 pub fn init() {
-    let accent = Color::Rgb { r: 0xE5, g: 0xC0, b: 0x7B }; // 黄色寄りのオレンジ。picker と同じ
-    let dim = Color::DarkGrey;
-    let cfg = RenderConfig::default()
+    let accent = Color::Rgb { r: 0xE5, g: 0xC0, b: 0x7B }; // 選択中、入力した値
+    let text = Color::Rgb { r: 0xD7, g: 0xDA, b: 0xE0 }; // 選んでいない選択肢
+    let dim = Color::Rgb { r: 0x7F, g: 0x84, b: 0x8E }; // ラベル、補足
+    let mut cfg = RenderConfig::default()
         .with_prompt_prefix(Styled::new("◆").with_fg(accent))
         .with_answered_prompt_prefix(Styled::new("◇").with_fg(dim))
         .with_highlighted_option_prefix(Styled::new("❯").with_fg(accent))
@@ -31,18 +33,28 @@ pub fn init() {
         .with_help_message(StyleSheet::new().with_fg(dim))
         .with_answer(StyleSheet::new().with_fg(accent))
         .with_canceled_prompt_indicator(Styled::new("canceled").with_fg(dim));
-    // 「name」「instruction」などのラベルは灰色にして、入力した値(強調色)を目立たせる
-    let mut cfg = cfg;
-    cfg.prompt = StyleSheet::new().with_fg(Color::Grey);
+    // 「name」「instruction」などのラベルは暗い灰色にして、入力した値(強調色)を目立たせる
+    cfg.prompt = StyleSheet::new().with_fg(dim);
+    cfg.option = StyleSheet::new().with_fg(text);
+    cfg.placeholder = StyleSheet::new().with_fg(dim);
     inquire::set_global_render_config(cfg);
 }
 
 // ---- メッセージ ----
 
+fn paint(s: &str, (r, g, b): (u8, u8, u8)) -> String {
+    use ratatui::crossterm::style::{Color as C, Stylize};
+    s.with(C::Rgb { r, g, b }).to_string()
+}
+
 /// 強調色(#E5C07B)で塗る。picker と inquire と同じ色にする。
 fn amber(s: &str) -> String {
-    use ratatui::crossterm::style::{Color as C, Stylize};
-    s.with(C::Rgb { r: 0xE5, g: 0xC0, b: 0x7B }).to_string()
+    paint(s, (0xE5, 0xC0, 0x7B))
+}
+
+/// ラベルや補足の暗い灰色(#7F848E)。
+fn dim(s: &str) -> String {
+    paint(s, (0x7F, 0x84, 0x8E))
 }
 
 /// 区切りの見出し。空行は入れない(`memm` の一覧の前だけが例外)。
@@ -52,7 +64,7 @@ pub fn step(msg: &str) {
 
 /// 補足。見出しの下に字下げして薄く出す。
 pub fn info(msg: &str) {
-    eprintln!("  {}", style(msg).dim());
+    eprintln!("  {}", dim(msg));
 }
 
 pub fn warn(msg: &str) {
@@ -159,7 +171,7 @@ fn to_items(projects: &[String]) -> Vec<picker::Item> {
 
 /// 選んだ結果を1行で残す(inquire の回答済みの表示と揃える)。
 fn answered(s: &str) {
-    eprintln!("{} {}", style("◇").dim(), amber(s));
+    eprintln!("{} {}", dim("◇"), amber(s));
 }
 
 pub fn ask_name() -> Option<String> {
@@ -200,7 +212,7 @@ pub fn select_lookup_dirs(roots: &[String]) -> Option<Vec<String>> {
     let picked = picker::pick_many(&items, Some("lookupDirs"), false)?;
     let dirs: Vec<String> = picked.into_iter().map(|i| candidates[i].clone()).collect();
     let shown = if dirs.is_empty() { "none".to_string() } else { dirs.join(", ") };
-    eprintln!("{} {} {}", style("◇").dim(), style("lookupDirs").color256(250), amber(&shown));
+    eprintln!("{} {} {}", dim("◇"), dim("lookupDirs"), amber(&shown));
     Some(dirs)
 }
 

@@ -20,6 +20,12 @@ const TIME_W: usize = 10;
 const MAX_PAGE: usize = 10;
 /// 強調色。黄色寄りのオレンジ(#E5C07B)。暗い背景で読みやすい
 const ACCENT: Color = Color::Rgb(0xE5, 0xC0, 0x7B);
+/// 選んでいない名前やパス。明るめの灰色。太字にしない(強調は選択中の行だけ)
+const TEXT: Color = Color::Rgb(0xD7, 0xDA, 0xE0);
+/// 本文。TEXT より一段暗い
+const SUB: Color = Color::Rgb(0xAB, 0xB2, 0xBF);
+/// ラベル、時刻、状態の行。さらに暗い灰色。端末の「灰色」(色番号7)は白に近く描かれることがあるので、RGB で指定する
+const DIM: Color = Color::Rgb(0x7F, 0x84, 0x8E);
 
 pub struct Item {
     pub name: String,
@@ -265,14 +271,14 @@ impl<'a> State<'a> {
         // 折り返すと表示が崩れるので、どの列も必ず幅に収める
         let name_max = width.saturating_sub(2 + mark_w + 1);
         let body_w = width.saturating_sub(2 + mark_w + name_w + GAP.len() * 2 + TIME_W + 1);
-        let dim = Style::new().fg(Color::DarkGray);
+        let dim = Style::new().fg(DIM);
         let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
 
         let mut out: Vec<Line<'static>> = Vec::new();
         if let Some(title) = &self.title {
             out.push(Line::from(vec![
                 Span::styled("◆ ", Style::new().fg(ACCENT)),
-                Span::styled(title.clone(), Style::new().fg(Color::Gray)),
+                Span::styled(title.clone(), dim),
             ]));
         }
         for (pos, &i) in f.iter().enumerate().skip(self.offset).take(self.page) {
@@ -291,7 +297,7 @@ impl<'a> State<'a> {
             let mut spans = vec![
                 if sel { Span::styled("❯ ", accent) } else { Span::raw("  ") },
                 mark,
-                Span::styled(name, if sel { accent } else { Style::new().add_modifier(Modifier::BOLD) }),
+                Span::styled(name, if sel { accent } else { Style::new().fg(TEXT) }),
             ];
             if show_time {
                 spans.push(Span::raw(GAP));
@@ -304,7 +310,7 @@ impl<'a> State<'a> {
                 spans.push(Span::raw(GAP));
                 spans.push(Span::styled(
                     truncate_width(it.body.trim(), body_w),
-                    if sel { Style::new().fg(ACCENT) } else { Style::new().fg(Color::Gray) },
+                    if sel { Style::new().fg(ACCENT) } else { Style::new().fg(SUB) },
                 ));
             }
             out.push(Line::from(spans));
@@ -335,7 +341,7 @@ impl<'a> State<'a> {
         if !self.query.is_empty() {
             out.push(Line::from(vec![
                 Span::styled("  / ", dim),
-                Span::raw(self.query.clone()),
+                Span::styled(self.query.clone(), Style::new().fg(ACCENT)),
                 Span::styled("▏", dim),
             ]));
         }
