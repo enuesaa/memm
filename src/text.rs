@@ -1,4 +1,4 @@
-//! 編集中の文字列とカーソル。1行の入力と複数行の入力で共有する。
+//! 編集中の文字列とカーソル。
 
 use ratatui::crossterm::event::KeyCode;
 use unicode_width::UnicodeWidthChar;

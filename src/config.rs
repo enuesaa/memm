@@ -79,12 +79,11 @@ impl Config {
             put(format!("agents.{name}.new"), new);
             put(format!("agents.{name}.resume"), resume);
         }
-        // やり取りをせずに終わる起動。lookup のディレクトリは、読むことだけを許可する。
-        // 値をいくつも取るオプションなので、依頼文の直前には置かない。
+        // `:` の付く action の起動。読むことと、プロジェクトの中の編集のほかは、聞かずに断らせる。
         // ほかのエージェントは確かめていないので、既定値を持たない
         put(
             "agents.claude.run".into(),
-            "claude --allowedTools Read,Grep,Glob --permission-mode acceptEdits -p",
+            "claude --permission-mode dontAsk --allowedTools Read,Grep,Glob,WebSearch,WebFetch,Edit(./**)",
         );
         for (k, v) in overrides {
             if validate_key(k).is_ok() {

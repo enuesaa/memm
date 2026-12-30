@@ -1,11 +1,5 @@
-use crate::{action, project};
+use crate::project;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
-
-pub struct Action {
-    pub name: String,
-    pub description: String,
-    pub prompt: String,
-}
 
 /// 続きから話せる会話。プロジェクトと action ごとに1つだけ覚える。
 #[derive(Debug, PartialEq)]
@@ -22,14 +16,6 @@ fn msg(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
-fn to_action(r: &Row) -> rusqlite::Result<Action> {
-    Ok(Action {
-        name: r.get(0)?,
-        description: r.get(1)?,
-        prompt: r.get(2)?,
-    })
-}
-
 impl Db {
     pub fn open() -> Result<Db, String> {
         let path = project::ensure_base_dir()?.join("memm.db");
@@ -39,12 +25,7 @@ impl Db {
 
     fn init(conn: Connection) -> Result<Db, String> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS actions (
-                name        TEXT PRIMARY KEY,
-                description TEXT NOT NULL DEFAULT '',
-                prompt      TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS config (
+            "CREATE TABLE IF NOT EXISTS config (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
@@ -73,40 +54,6 @@ impl Db {
         let mut stmt = self.conn.prepare(sql).map_err(msg)?;
         let rows = stmt.query_map([], f).map_err(msg)?;
         rows.collect::<Result<_, _>>().map_err(msg)
-    }
-
-    /// 保存されたものがなければ、組み込みの action を返す。
-    pub fn get_action(&self, name: &str) -> Result<Option<Action>, String> {
-        let sql = "SELECT name, description, prompt FROM actions WHERE name = ?1";
-        let saved = self
-            .conn
-            .query_row(sql, params![name], to_action)
-            .optional()
-            .map_err(msg)?;
-        Ok(saved.or_else(|| action::builtin(name)))
-    }
-
-    /// 組み込みの action を含む。
-    pub fn list_actions(&self) -> Result<Vec<Action>, String> {
-        let mut actions = self.query("SELECT name, description, prompt FROM actions", to_action)?;
-        for (name, _, _) in action::BUILTIN {
-            if !actions.iter().any(|a| a.name == name) {
-                actions.extend(action::builtin(name));
-            }
-        }
-        // 最初からあるものを使う順に、続けて自分で足したものを名前順に
-        let rank = |a: &Action| action::BUILTIN.iter().position(|(n, _, _)| *n == a.name);
-        actions.sort_by_key(|a| (rank(a).unwrap_or(usize::MAX), a.name.clone()));
-        Ok(actions)
-    }
-
-    pub fn upsert_action(&self, name: &str, description: &str, prompt: &str) -> Result<(), String> {
-        self.execute(
-            "INSERT INTO actions (name, description, prompt) VALUES (?1, ?2, ?3)
-             ON CONFLICT(name) DO UPDATE SET description = ?2, prompt = ?3",
-            params![name, description, prompt],
-        )?;
-        Ok(())
     }
 
     /// プロジェクトの最後の会話の action。
@@ -184,23 +131,6 @@ impl Db {
     pub fn unset_config(&self, key: &str) -> Result<bool, String> {
         Ok(self.execute("DELETE FROM config WHERE key = ?1", params![key])? > 0)
     }
-
-    pub fn remove_action(&self, name: &str) -> Result<bool, String> {
-        Ok(self.execute("DELETE FROM actions WHERE name = ?1", params![name])? > 0)
-    }
-}
-
-pub fn validate_action_name(name: &str) -> Result<(), String> {
-    let ok = !name.is_empty()
-        && !name.starts_with('-')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if ok {
-        Ok(())
-    } else {
-        Err("Action name must be alphanumeric with - or _ (no ':')".to_string())
-    }
 }
 
 #[cfg(test)]
@@ -209,23 +139,6 @@ mod tests {
 
     fn db() -> Db {
         Db::init(Connection::open_in_memory().unwrap()).unwrap()
-    }
-
-    #[test]
-    fn built_in_actions_can_be_overridden_and_reset() {
-        let db = db();
-        db.upsert_action("aaa", "", "x").unwrap();
-        db.upsert_action("apply", "自分用", "y").unwrap();
-        let names = |db: &Db| -> Vec<String> {
-            let actions = db.list_actions().unwrap();
-            actions.into_iter().map(|a| a.name).collect()
-        };
-        assert_eq!(names(&db), ["discuss", "apply", "refine", "review", "aaa"]);
-        assert_eq!(db.get_action("apply").unwrap().unwrap().prompt, "y");
-        assert!(db.remove_action("apply").unwrap());
-        assert_ne!(db.get_action("apply").unwrap().unwrap().prompt, "y");
-        assert!(!db.remove_action("apply").unwrap());
-        assert!(db.get_action("none").unwrap().is_none());
     }
 
     #[test]

@@ -4,10 +4,11 @@ use crate::db::{Db, Session};
 use crate::{project, term, ui, web};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -196,7 +197,7 @@ impl Talk {
         action_request(&with_note(&self.prompt, self.note.as_deref()))
     }
 
-    /// やり取りをせずに終わらせる起動。会話をする action や、その起動がないエージェントでは None。
+    /// 任せて、終わったら閉じる起動。会話をする action や、その起動がないエージェントでは None。
     fn quiet(&self, cfg: &Config, dir: &Path, project: &str) -> Option<Result<Command, String>> {
         if action::is_command(&self.name) {
             return None;
@@ -206,9 +207,11 @@ impl Talk {
             "README.md を読んでください。\n\n{}\n\nやり取りはできないので、質問せずに最後まで進めてください。",
             self.request()
         );
-        let cmd = command(&cmdline, Some(&prompt), dir, project);
-        Some(cmd.map(|mut cmd| {
-            cmd.stdin(Stdio::null());
+        Some(command(&cmdline, None, dir, project).map(|mut cmd| {
+            if cfg.agent_name() == "claude" {
+                cmd.args(["--settings", ANSWER_HOOK]);
+            }
+            cmd.arg(prompt);
             cmd
         }))
     }
@@ -232,17 +235,16 @@ pub fn with_note(prompt: &str, note: Option<&str>) -> String {
     }
 }
 
-/// 議論。`memm discuss` と同じもので、`action edit` で直した内容も使う。
-pub fn discussion(recreate: bool) -> Result<Talk, String> {
-    let action = Db::open()?.get_action(DISCUSS)?;
-    let action = action.ok_or("Action 'discuss' not found")?;
-    Ok(Talk {
-        name: action.name,
-        prompt: action.prompt,
+/// 議論。`memm discuss` と同じもの。
+pub fn discussion(recreate: bool) -> Talk {
+    let action = action::find(DISCUSS).expect("ACTIONS にある");
+    Talk {
+        name: action.name.to_string(),
+        prompt: action.prompt.to_string(),
         note: None,
         recreate,
         back: false,
-    })
+    }
 }
 
 /// 会話に付ける番号(UUID v4)。
@@ -316,39 +318,25 @@ pub fn current_talk(project: &str) -> Option<Current> {
     })
 }
 
-/// エージェントの中で action を頼んだとき、その会話を action のものとして記録する。
-pub fn note_talk_inside(action: &str) {
-    if let Ok(project) = std::env::var(PROJECT_ENV) {
-        record_talk(&project, action);
-    }
-}
-
 fn record_talk(project: &str, action: &str) {
     if let Err(e) = Db::open().and_then(|db| db.set_last_talk(project, action)) {
         ui::warn(&e);
     }
 }
 
-/// ビューアーから、`discuss` と並べて実行する action。
+/// ビューアーから実行できる action。
 pub struct Job {
     pub name: String,
-    /// まだ実行していなければ None
-    pub state: Option<JobState>,
+    /// 前に実行したときの返事。まだなければ None
+    pub answer: Option<String>,
 }
 
-#[derive(Clone, PartialEq)]
-pub enum JobState {
-    Running,
-    /// エージェントの最後の返事
-    Done(String),
-    /// 出力の全部
-    Failed(String),
-}
+static RESULTS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// ビューアーから、会話を終わらせた後に実行するように頼まれた action
+static NEXT: Mutex<Option<String>> = Mutex::new(None);
 
-static JOBS: Mutex<BTreeMap<String, JobState>> = Mutex::new(BTreeMap::new());
-
-fn jobs() -> MutexGuard<'static, BTreeMap<String, JobState>> {
-    JOBS.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// ビューアーから実行できる action。会話をするものは出さない。
@@ -356,47 +344,77 @@ pub fn list_jobs() -> Vec<Job> {
     if !Config::load().is_ok_and(|cfg| cfg.agent_cmd("run").is_ok()) {
         return vec![];
     }
-    let actions = Db::open().and_then(|db| db.list_actions());
-    let started = jobs();
-    let names = actions.unwrap_or_default().into_iter().map(|a| a.name);
+    let results = lock(&RESULTS);
+    let names = action::ACTIONS.into_iter().map(|a| a.name);
     names
         .filter(|name| !action::is_command(name))
         .map(|name| Job {
-            state: started.get(&name).cloned(),
-            name,
+            answer: results.get(name).cloned(),
+            name: name.to_string(),
         })
         .collect()
 }
 
-/// action を裏で実行する。進行中の会話には触らない。実行できないか、もう動いていれば false。
-pub fn start_job(dir: &Path, project: &str, name: &str) -> bool {
-    let action = Db::open().and_then(|db| db.get_action(name));
-    let (Ok(cfg), Ok(Some(action))) = (Config::load(), action) else {
-        return false;
-    };
-    let Some(Ok(mut cmd)) = chosen(action).quiet(&cfg, dir, project) else {
-        return false;
-    };
-    let mut started = jobs();
-    if started.get(name) == Some(&JobState::Running) {
+/// `id` の会話を終わらせて、action を実行させる。できなければ false。
+pub fn request_run(id: u32, name: &str) -> bool {
+    if !list_jobs().iter().any(|j| j.name == name) {
         return false;
     }
-    started.insert(name.to_string(), JobState::Running);
-    let name = name.to_string();
-    std::thread::spawn(move || {
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
-        let state = match cmd.output() {
-            Ok(out) if out.status.success() => JobState::Done(text(&out.stdout)),
-            Ok(out) => JobState::Failed(text(&[out.stdout, out.stderr].concat())),
-            Err(e) => JobState::Failed(e.to_string()),
-        };
-        jobs().insert(name, state);
-    });
+    let mut next = lock(&NEXT);
+    if !request_stop(id) {
+        return false;
+    }
+    lock(&RESULTS).remove(name);
+    *next = Some(name.to_string());
     true
+}
+
+/// 返事が終わったら ANSWER_ENV のファイルに書かせる、Claude Code のフック。利用者の設定には足されるだけ。
+const ANSWER_HOOK: &str =
+    r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"cat > \"$MEMM_ANSWER\""}]}]}}"#;
+const ANSWER_ENV: &str = "MEMM_ANSWER";
+
+/// 任せて、返事が終わったら閉じる。返事は控えて、ビューアーに出す。
+/// 利用者が途中で終了させたら、返事はないままにする。
+fn run_quiet(
+    mut cmd: Command,
+    talk: &Talk,
+    show: bool,
+    stop: impl Fn() -> bool,
+) -> Result<Ended, String> {
+    let path = project::ensure_base_dir()?.join(format!(".answer-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    cmd.env(ANSWER_ENV, &path);
+    let mut answer = None;
+    let ended = converse_once(cmd, || {
+        answer = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| parse_answer(&text));
+        answer.is_some() || stop()
+    });
+    let _ = std::fs::remove_file(&path);
+    if let Some(answer) = answer {
+        if show {
+            println!("{answer}");
+        }
+        lock(&RESULTS).insert(talk.name.clone(), answer);
+    }
+    ended
+}
+
+/// フックが書いた返事。書いている途中か、裏の作業が残っていて返事が続くなら None。
+fn parse_answer(text: &str) -> Option<String> {
+    let event: Value = serde_json::from_str(text).ok()?;
+    let waiting = event["background_tasks"]
+        .as_array()
+        .is_some_and(|tasks| !tasks.is_empty());
+    let answer = event["last_assistant_message"].as_str()?;
+    (!waiting).then(|| answer.trim().to_string())
 }
 
 /// 会話を始める。利用者が終了させたら、その終了コードを返す。
 /// ビューアーから会話だけを止められたときは、次の会話を選ばせて続ける。
+/// やり取りをしない action は、終わっても止められても、`discuss` に戻る。
 /// 一覧の前の空行は、二重にならないように、呼び出す前に入れておく。
 pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<i32, String> {
     let mut talk = first;
@@ -405,10 +423,15 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
         if term::exiting() {
             return Ok(0);
         }
+        let asked = lock(&NEXT).take();
+        let asked = asked.and_then(|name| action::find(&name));
         talk = match ended {
-            Ended::Exited(_) if talk.back => discussion(false)?,
+            Ended::Stopped if let Some(action) = asked => chosen(action),
+            _ if talk.back => discussion(false),
+            // 返事が終わったので閉じた
+            Ended::Stopped if !action::is_command(&talk.name) => return Ok(0),
             Ended::Exited(status) => return Ok(status.code().unwrap_or(1)),
-            Ended::Stopped => match choose()? {
+            Ended::Stopped => match choose() {
                 Some(next) if !term::exiting() => next,
                 _ => return Ok(0),
             },
@@ -420,20 +443,20 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
 }
 
 /// 次の会話を選ばせる。None は終了。
-pub fn choose() -> Result<Option<Talk>, String> {
-    Ok(match ui::select_next(Db::open()?.list_actions()?) {
+pub fn choose() -> Option<Talk> {
+    match ui::select_next() {
         None => None,
-        Some(ui::Next::Recreate) => Some(discussion(true)?),
+        Some(ui::Next::Recreate) => Some(discussion(true)),
         Some(ui::Next::Action(action)) => Some(chosen(action)),
-    })
+    }
 }
 
 /// 一覧やビューアーで選んだ action。
-fn chosen(action: crate::db::Action) -> Talk {
+fn chosen(action: action::Action) -> Talk {
     Talk {
-        back: !action::is_command(&action.name),
-        name: action.name,
-        prompt: action.prompt,
+        back: !action::is_command(action.name),
+        name: action.name.to_string(),
+        prompt: action.prompt.to_string(),
         note: None,
         recreate: false,
     }
@@ -441,16 +464,24 @@ fn chosen(action: crate::db::Action) -> Talk {
 
 fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ended, String> {
     static LAST: AtomicU32 = AtomicU32::new(0);
-    let run = |cmd: Command| {
+    let run = |cmd: Command, quiet: bool| {
         let id = LAST.fetch_add(1, SeqCst) + 1;
         RUNNING.store(id, SeqCst);
-        let ended = converse_once(cmd, || STOP.load(SeqCst) == id);
+        let stop = || STOP.load(SeqCst) == id;
+        let ended = match quiet {
+            true => {
+                // ビューアーで読めなければ、端末に出す
+                let show = !talk.back || cfg.editor() != "web";
+                run_quiet(cmd, talk, show, stop)
+            }
+            false => converse_once(cmd, stop),
+        };
         RUNNING.store(0, SeqCst);
         ended
     };
     if let Some(cmd) = talk.quiet(cfg, dir, project) {
         record_talk(project, &talk.name);
-        return run(cmd?);
+        return run(cmd?, true);
     }
     let new = cfg.agent_cmd("new")?;
     let agent = cfg.agent_name();
@@ -468,7 +499,7 @@ fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ende
             continuation((&new, &resume), agent, &session, last.as_deref(), talk)
     {
         let started = Instant::now();
-        let ended = run(command(&cmdline, message.as_deref(), dir, project)?)?;
+        let ended = run(command(&cmdline, message.as_deref(), dir, project)?, false)?;
         // すぐに失敗したら、続けられる会話がないとみなす
         let failed = matches!(&ended, Ended::Exited(status) if !status.success());
         if !failed || started.elapsed() >= Duration::from_secs(3) {
@@ -482,7 +513,7 @@ fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ende
     }
     let prompt = format!("README.md を読んでください。\n\n{}", talk.request());
     let cmdline = new.replace(SESSION, &id);
-    run(command(&cmdline, Some(&prompt), dir, project)?)
+    run(command(&cmdline, Some(&prompt), dir, project)?, false)
 }
 
 #[cfg(test)]
@@ -524,6 +555,19 @@ mod tests {
         assert!(!go(APPLY, &talk(DISCUSS, None)));
         assert!(!go(DISCUSS, &talk(DISCUSS, Some("追伸"))));
         assert!(!go(APPLY, &talk(APPLY, None)));
+    }
+
+    #[test]
+    fn the_answer_waits_for_background_tasks() {
+        let read = |tasks: &str| {
+            let text = r#"{"last_assistant_message":" a\n","background_tasks":TASKS}"#;
+            parse_answer(&text.replace("TASKS", tasks))
+        };
+        assert_eq!(read("[]").as_deref(), Some("a"));
+        assert_eq!(read("[{}]"), None);
+        assert_eq!(parse_answer(r#"{"last_assis"#), None);
+        assert!(serde_json::from_str::<Value>(ANSWER_HOOK).is_ok());
+        assert!(ANSWER_HOOK.contains(ANSWER_ENV));
     }
 
     #[test]

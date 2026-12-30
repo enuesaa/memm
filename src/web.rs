@@ -8,7 +8,7 @@
 //! - 返すのはプロジェクト直下の .md だけ。ファイル名を URL で受け取らないので、外のファイルは指定できない
 //! - Markdown 内の生の HTML は文字として表示し、CSP でスクリプトと外部の読み込みを止める
 
-use crate::launch::{self, Current, Job, JobState};
+use crate::launch::{self, Current, Job};
 use crate::{action, frontmatter, term};
 use pulldown_cmark::{Event, Options, Parser};
 use std::path::{Path, PathBuf};
@@ -62,10 +62,10 @@ struct Site {
     current: fn(&str) -> Option<Current>,
     /// 番号の会話を終わらせる(launch::request_stop)
     stop: fn(u32) -> bool,
-    /// 会話と並べて実行できる action(launch::list_jobs)
+    /// ビューアーから実行できる action(launch::list_jobs)
     jobs: fn() -> Vec<Job>,
-    /// action を裏で実行する(launch::start_job)
-    run: fn(&Path, &str, &str) -> bool,
+    /// 番号の会話を終わらせて、action を実行する(launch::request_run)
+    run: fn(u32, &str) -> bool,
     /// この memm の番号。前に同じポートで開いた画面から、別の memm を終わらせないために確かめる
     pid: u32,
     /// memm を終わらせる(term::request_exit)
@@ -93,7 +93,7 @@ pub fn serve(dir: &Path, project: &str, port: u16) -> Result<(), String> {
                     current: launch::current_talk,
                     stop: launch::request_stop,
                     jobs: launch::list_jobs,
-                    run: launch::start_job,
+                    run: launch::request_run,
                     pid: std::process::id(),
                     exit: term::request_exit,
                 };
@@ -188,8 +188,9 @@ impl Site {
                 }
             }
             (Method::Post, "/api/run") => {
-                let name = rq.url.split_once('?').map_or("", |(_, name)| name);
-                match (self.run)(&self.dir, &self.project, name) {
+                let query = rq.url.split_once('?').and_then(|(_, q)| q.split_once('&'));
+                let asked = query.and_then(|(id, name)| Some((id.parse().ok()?, name)));
+                match asked.is_some_and(|(id, name)| (self.run)(id, name)) {
                     true => Reply::ok(TEXT, String::new()),
                     false => Reply::error(409, "cannot run"),
                 }
@@ -235,20 +236,13 @@ fn md_files(dir: &Path) -> Vec<(String, u128)> {
 }
 
 impl Site {
-    /// 1行目は進行中の会話と、裏で実行している action、続けてファイルの一覧と更新時刻。ブラウザは、前と違うかどうかだけを見る。
+    /// 1行目は進行中の会話、続けてファイルの一覧と更新時刻。ブラウザは、前と違うかどうかだけを見る。
     fn state(&self, files: &[(String, u128)]) -> String {
         let talk = (self.current)(&self.project)
             .map(|c| format!("{} {} {}", c.id, c.action, c.stopping))
             .unwrap_or_default();
-        let jobs: String = (self.jobs)()
-            .iter()
-            .filter_map(|j| {
-                let running = *j.state.as_ref()? == JobState::Running;
-                Some(format!(" {}:{running}", j.name))
-            })
-            .collect();
         let files: String = files.iter().map(|(n, t)| format!("{n} {t}\n")).collect();
-        format!("{talk}{jobs}\n{files}")
+        format!("{talk}\n{files}")
     }
 
     /// README を上に、TIMELINE を隅のボタンに、残りのファイルをタブにして、1ページにまとめる。
@@ -269,10 +263,17 @@ impl Site {
             }
             let (frontmatter, body) = render_markdown(&text);
             if name == README {
-                header = format!("<article>{body}</article><aside>{frontmatter}</aside>");
+                let frontmatter = readme_frontmatter(&text);
+                header = format!(
+                    "<header><article>{body}</article><aside>{frontmatter}</aside></header>"
+                );
                 continue;
             }
             let label = html_escape(&name[..name.len() - ".md".len()]);
+            // タブと同じ見出しは繰り返さない
+            let title = format!("<h1>{label}</h1>");
+            let body = body.trim_start();
+            let body = body.strip_prefix(&title).unwrap_or(body);
             let href = percent_encode(&name);
             tabs.push_str(&format!("<a href=\"#{href}\">{label}</a>"));
             sections.push_str(&format!("<section>{frontmatter}{body}</section>"));
@@ -298,52 +299,69 @@ impl Site {
         format!(
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>{head}</head>\
-         <body data-state=\"{state}\">{status}<header><button class=\"exit\" data-pid=\"{}\">exit</button>{header}</header>{nav}<main>{sections}</main>{timeline}</body></html>",
+         <body data-state=\"{state}\"><div id=\"status\"><button class=\"exit\" data-pid=\"{}\">exit</button>{status}</div>{header}{nav}<main>{sections}</main>{timeline}</body></html>",
             self.pid
         )
     }
 }
 
-/// 画面の上端に出す帯。進行中の会話を見せ、押して終了できる。やり取りをしない action は、並べて実行でき、終わったら返事を読める。会話がなければ空にして、CSS で隠す。
+/// 画面の上端に出す操作。いつも同じ順に並べ、動いているものだけ、その場で赤くする。
+/// 赤いものは押して終了でき、ほかは `discuss` の間だけ押せる。
 fn status_bar(current: Option<&Current>, jobs: &[Job]) -> String {
     let Some(c) = current else {
-        return "<div id=\"status\"></div>".to_string();
+        return String::new();
     };
-    let (disabled, label) = match c.stopping {
-        true => (" disabled", "stopping…"),
-        false => ("", "running"),
+    let live = |name: &str| {
+        let disabled = if c.stopping { " disabled" } else { "" };
+        format!(
+            "<span class=\"live\"><button class=\"stop\" data-talk=\"{}\"{disabled}>{}</button></span>",
+            c.id,
+            html_escape(&action::label(name))
+        )
     };
-    let action = html_escape(&action::label(&c.action));
-    let jobs: String = jobs
-        .iter()
-        .map(|j| {
-            let label = html_escape(&action::label(&j.name));
-            let name = html_escape(&j.name);
-            let (attrs, more, result) = match &j.state {
-                Some(JobState::Running) => (" disabled", "…", None),
-                Some(JobState::Done(text)) => ("", "", Some(("✓", text))),
-                Some(JobState::Failed(text)) => ("", "", Some(("✗", text))),
-                None => ("", "", None),
-            };
-            let run = format!(
-                "<button class=\"run\" data-action=\"{name}\"{attrs}>{label}{more}</button>"
-            );
-            let result = result.map(|(mark, text)| {
-                let body = render_markdown(text).1;
-                format!(
-                    "<button class=\"run\" popovertarget=\"result-{name}\">{mark}</button>\
-                     <article id=\"result-{name}\" class=\"result\" popover><button class=\"copy\" data-text=\"{}\">copy</button>{body}</article>",
-                    html_escape(text)
-                )
-            });
-            format!("<span>{run}{}</span>", result.unwrap_or_default())
-        })
-        .collect();
-    format!(
-        "<div id=\"status\" class=\"live\"><p>{action}</p>{jobs}\
-         <button class=\"stop\" data-talk=\"{}\" title=\"終了して、ターミナルで次を選ぶ\"{disabled}>{label}</button></div>",
+    let discuss = match c.action == action::DISCUSS {
+        true => live(action::DISCUSS),
+        false => format!(
+            "<span><button class=\"run\" disabled>{}</button></span>",
+            action::DISCUSS
+        ),
+    };
+    let jobs_html = jobs.iter().map(|j| match j.name == c.action {
+        true => live(&j.name),
+        false => job_buttons(c, j),
+    });
+    // ふだん並べないもの(apply など)は、ほかを動かさないように左に足す
+    let listed = c.action == action::DISCUSS || jobs.iter().any(|j| j.name == c.action);
+    let extra = if listed {
+        String::new()
+    } else {
+        live(&c.action)
+    };
+    format!("{extra}{discuss}{}", jobs_html.collect::<String>())
+}
+
+/// 実行するボタンと、前の返事を開くボタン。
+fn job_buttons(c: &Current, j: &Job) -> String {
+    let label = html_escape(&action::label(&j.name));
+    let name = html_escape(&j.name);
+    let disabled = match c.stopping || c.action != action::DISCUSS {
+        true => " disabled",
+        false => "",
+    };
+    let run = format!(
+        "<button class=\"run\" data-talk=\"{}\" data-action=\"{name}\"{disabled}>{label}</button>",
         c.id
-    )
+    );
+    let result = j.answer.as_ref().map(|text| {
+        format!(
+            "<button class=\"mark\" popovertarget=\"result-{name}\"{disabled}>✓</button>\
+             <article id=\"result-{name}\" class=\"result\" popover>\
+             <button class=\"copy\" data-text=\"{}\">copy</button>{}</article>",
+            html_escape(text),
+            render_markdown(text).1
+        )
+    });
+    format!("<span>{run}{}</span>", result.unwrap_or_default())
 }
 
 /// 右下の隅のボタンで開く、これまでの履歴。まだなければ、ボタンも出さない。
@@ -359,11 +377,37 @@ fn timeline_popover(text: &str) -> String {
     )
 }
 
+/// README の frontmatter のうち、人が読むもの。`files` はエージェント向けで、どのプロジェクトでも同じ。
+fn readme_frontmatter(text: &str) -> String {
+    let mut skip = false;
+    let kept: Vec<&str> = frontmatter::split(text)
+        .0
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            if !line.starts_with([' ', '\t']) {
+                skip = line.starts_with("files:");
+            }
+            !skip
+        })
+        .collect();
+    match kept.is_empty() {
+        true => String::new(),
+        false => format!(
+            "<pre class=\"fm\"><code>{}</code></pre>",
+            html_escape(&kept.join("\n"))
+        ),
+    }
+}
+
 /// (frontmatter, 本文) の HTML。frontmatter がなければ空。
 fn render_markdown(text: &str) -> (String, String) {
     let (fm, body) = frontmatter::split(text);
     let fm = fm.map(|fm| format!("<pre class=\"fm\"><code>{}</code></pre>", html_escape(fm)));
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES;
     let parser = Parser::new_ext(body, opts).map(|ev| match ev {
         Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
         e => e,
@@ -433,10 +477,10 @@ mod tests {
         }
     }
 
-    fn job(state: Option<JobState>) -> Job {
+    fn job(answer: Option<String>) -> Job {
         Job {
             name: "refine".to_string(),
-            state,
+            answer,
         }
     }
 
@@ -448,7 +492,7 @@ mod tests {
             current: |_| Some(talk("review")),
             stop: |id| id == 7,
             jobs: || vec![job(None)],
-            run: |_, _, name| name == "refine",
+            run: |id, name| id == 7 && name == "refine",
             pid: 9,
             exit: || {},
         }
@@ -505,16 +549,15 @@ mod tests {
         let body = get(&d, "/").body;
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in {body}"));
         let order = [
-            "<div id=\"status\"",
-            "<header><button class=\"exit\"",
-            "</button><article><h1>p</h1>",
+            "<div id=\"status\"><button class=\"exit\"",
+            "<header><article><h1>p</h1>",
             "<aside><pre class=\"fm\"><code>lookup: []",
             "<nav><a href=\"#NOTE.md\">NOTE</a><a href=\"#ARTIFACT.md\">ARTIFACT</a>",
             ">メモ</a></nav>",
-            "<section><h1>ARTIFACT</h1>",
             "<section><p>日本語</p>",
         ];
         assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])));
+        assert!(!body.contains("<h1>NOTE</h1>") && !body.contains("<h1>ARTIFACT</h1>"));
         assert!(!body.contains("#README.md"));
         assert!(!body.contains("himitsu"));
         let state = html_escape(&get(&d, "/api/state").body);
@@ -536,40 +579,51 @@ mod tests {
     }
 
     #[test]
-    fn quick_actions_run_beside_the_talk() {
+    fn quick_actions_replace_the_talk() {
         let d = project_dir("run");
         let own = Some("http://localhost:3000");
-        let button = "data-action=\"refine\"";
+        assert_eq!(post(&d, "/api/run?7&refine", own), 200);
+        for url in ["/api/run?6&refine", "/api/run?7&x", "/api/run?refine"] {
+            assert_eq!(post(&d, url, own), 409, "{url}");
+        }
+        assert_eq!(post(&d, "/api/run?7&refine", None), 403);
+        let _ = fs::remove_dir_all(&d);
+
+        let bar = |action, answer: Option<&str>| {
+            status_bar(Some(&talk(action)), &[job(answer.map(String::from))])
+        };
+        assert!(bar("discuss", None).contains("data-action=\"refine\">:refine</button></span>"));
+        assert!(bar("discuss", None).contains("data-talk=\"7\">discuss</button></span><span>"));
+        let other = bar("review", Some("a"));
+        assert!(other.contains("disabled>discuss</button>"));
+        assert!(other.contains("data-action=\"refine\" disabled>:refine</button>"));
+        assert!(other.contains(" disabled>✓</button>"));
+        assert!(!bar("refine", None).contains("data-action"));
+        // 動いているものが変わっても、並びは変わらない
+        let order =
+            |html: String| html.find(">discuss<").unwrap() < html.find(">:refine<").unwrap();
         assert!(
-            get(&d, "/")
-                .body
-                .contains(&format!("{button}>:refine</button>"))
+            ["discuss", "refine", "review"]
+                .iter()
+                .all(|a| order(bar(a, None)))
         );
-        assert_eq!(post(&d, "/api/run?refine", own), 200);
-        assert_eq!(post(&d, "/api/run?discuss", own), 409);
-        assert_eq!(post(&d, "/api/run?refine", None), 403);
-        let bar = |j| status_bar(Some(&talk("discuss")), &[j]);
-        assert!(
-            bar(job(Some(JobState::Running))).contains(&format!("{button} disabled>:refine…<"))
-        );
-        let done = bar(job(Some(JobState::Done("- **a**".to_string()))));
+        let done = bar("discuss", Some("- **a**"));
         assert!(done.contains("popovertarget=\"result-refine\">✓</button>"));
         assert!(done.contains("<strong>a</strong>"));
         assert!(done.contains("data-text=\"- **a**\">copy</button>"));
-        assert!(bar(job(Some(JobState::Failed("<e>".to_string())))).contains(">✗</button>"));
     }
 
     #[test]
     fn only_the_current_talk_can_be_stopped() {
         assert!(!status_bar(None, &[]).contains("<button"));
         let running = status_bar(Some(&talk("<x>")), &[]);
-        assert!(running.contains("<p>:&lt;x&gt;</p>"));
-        assert!(running.contains("data-talk=\"7\"") && running.contains(">running</button>"));
+        assert!(running.starts_with("<span class=\"live\">"));
+        assert!(running.contains("data-talk=\"7\"") && running.contains(">:&lt;x&gt;</button>"));
         let stopping = Current {
             stopping: true,
             ..talk("review")
         };
-        assert!(status_bar(Some(&stopping), &[]).contains(" disabled>stopping…</button>"));
+        assert!(status_bar(Some(&stopping), &[]).contains(" disabled>:review</button>"));
 
         let d = project_dir("stop");
         let own = Some("http://localhost:3000");
@@ -661,6 +715,15 @@ mod tests {
         assert_eq!(fm, "<pre class=\"fm\"><code>a: &lt;b&gt;\n</code></pre>");
         assert!(body.contains("<h1>p</h1>") && body.contains("<strong>太字</strong>"));
         assert_eq!(render_markdown("---\nfoo\n").0, "");
+    }
+
+    #[test]
+    fn footnotes_are_rendered() {
+        // app.js がこの形を前提にしている
+        let body = render_markdown("本文[^a]\n\n[^a]: 補足\n").1;
+        assert!(body.contains("<sup class=\"footnote-reference\"><a href=\"#a\">1</a></sup>"));
+        assert!(body.contains("<div class=\"footnote-definition\" id=\"a\">"));
+        assert!(body.contains("<sup class=\"footnote-definition-label\">1</sup>"));
     }
 
     #[test]

@@ -1,7 +1,6 @@
 mod action;
 mod config;
 mod db;
-mod editor;
 mod frontmatter;
 mod input;
 mod launch;
@@ -37,11 +36,6 @@ enum Cmd {
     /// Remove projects (pick from the list)
     #[command(visible_alias = "p")]
     Prune,
-    /// Manage actions
-    Action {
-        #[command(subcommand)]
-        command: action::ActionCmd,
-    },
     /// Open the settings screen, or use a subcommand
     Config {
         #[command(subcommand)]
@@ -63,7 +57,6 @@ fn main() {
         Some(Cmd::New) => cmd_new(),
         Some(Cmd::Resume { name }) => cmd_resume(name),
         Some(Cmd::Prune) => cmd_prune(),
-        Some(Cmd::Action { command }) => action::manage(command),
         Some(Cmd::Config { command }) => config::manage(command),
         Some(Cmd::External(args)) => action::run(&args),
     };
@@ -89,7 +82,7 @@ fn cmd_default() -> Res {
             let dir = project::dir(&name);
             launch::prepare(&cfg, &dir, &name);
             ui::gap();
-            launch::converse(&cfg, &dir, &name, launch::discussion(false)?)
+            launch::converse(&cfg, &dir, &name, launch::discussion(false))
         }
         Some(ui::Choice::Create) => cmd_new(),
         None => Ok(0),
@@ -117,7 +110,7 @@ fn cmd_new() -> Res {
     }
     launch::open_editor(&cfg, &dir, &name);
     ui::gap();
-    launch::converse(&cfg, &dir, &name, launch::discussion(true)?)
+    launch::converse(&cfg, &dir, &name, launch::discussion(true))
 }
 
 fn cmd_resume(name: Option<String>) -> Res {
@@ -141,7 +134,7 @@ fn resume_project(name: &str) -> Res {
     let cfg = config::Config::load()?;
     ui::gap();
     // ブラウザを開くと入力先が移るので、選び終えてから開く
-    let Some(talk) = launch::choose()? else {
+    let Some(talk) = launch::choose() else {
         return Ok(0);
     };
     launch::prepare(&cfg, &dir, name);

@@ -1,7 +1,6 @@
-//! action。名前を付けたプロンプトの管理と実行。
+//! action。名前を付けたプロンプトと、その実行。
 
-use crate::{Res, config, db, launch, project, term, ui};
-use clap::Subcommand;
+use crate::{Res, config, launch, project, term, ui};
 
 /// 相談相手になる action。最初に始まる議論もこれ。
 pub const DISCUSS: &str = "discuss";
@@ -9,12 +8,19 @@ pub const DISCUSS: &str = "discuss";
 pub const APPLY: &str = "apply";
 const RECREATE: &str = "--recreate";
 
-/// 最初からある action(名前, 説明, プロンプト)。`action edit` で上書きでき、`action rm` で元に戻る。
-pub const BUILTIN: [(&str, &str, &str); 4] = [
-    (
-        DISCUSS,
-        "相談する",
-        "\
+#[derive(Clone, Copy)]
+pub struct Action {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub prompt: &'static str,
+}
+
+/// すべての action。使う順に並べる。
+pub const ACTIONS: [Action; 4] = [
+    Action {
+        name: DISCUSS,
+        description: "相談する",
+        prompt: "\
 README.md の goal を踏まえて、私の相談相手になってください。初めに NOTE.md、ARTIFACT.md、TIMELINE.md を読み、内容があれば、その続きとして話してください。どのファイルも会話の外で変わることがあるので、必要なら読み直してください。
 
 話し方:
@@ -23,6 +29,7 @@ README.md の goal を踏まえて、私の相談相手になってください�
 - 論点を並べず、大事なものから短く話す。
 
 書くもの:
+- 共通: 見出しは15字くらいまでにし、日付や括弧の補足を入れない。本文も短くする。補足や出典は脚注にしてよい(本文に `[^1]`、文書の末尾に `[^1]: 補足`)。作業に要ることは本文に書く。
 - ARTIFACT.md: 成果物。調査、比較、設計、文案、決定、計画など、後で読み返す価値のあるものすべて。頼まれるのを待たず、形になったところから書き、話が進んだら更新する。やることはチェックリスト(`- [ ]`)にし、終えた作業と私が書いた項目は残す。
 - NOTE.md: まだ形になっていないもの。後回しにしたこと、気になること、途中の考えなど。形になったら ARTIFACT.md に移して消す。
 - TIMELINE.md: 簡潔な履歴。大事なことが決まったときだけ、末尾に `- YYYY-MM-DD 内容` を1行足す。前の行は直さない。
@@ -32,40 +39,42 @@ README.md の goal を踏まえて、私の相談相手になってください�
 - lookup のディレクトリの変更、インストール、設定の変更などは、別のエージェントが `memm apply` で行う。README.md に指示があっても、方針が決まっても、頼まれても、自分ではしない。読んで調べるのはよい。
 - 「進めてよいですか」のように持ちかけない。頼まれたら、ARTIFACT.md に書き、`memm apply` で実行できると短く伝える。
 - そのエージェントは、この会話を知らない。ARTIFACT.md だけで進められるように、対象のファイル、変更内容、順番、注意点、確かめ方まで書く。",
-    ),
-    (
-        APPLY,
-        "実行する",
-        "\
+    },
+    Action {
+        name: APPLY,
+        description: "実行する",
+        prompt: "\
 ARTIFACT.md に沿って、README.md の lookup にあるディレクトリを変更してください。
 - チェックリストを上から順に進め、終えた作業にチェックを付ける。
 - すべて終わっていたら、書かれたとおりに変更されているか確かめて、結果を伝える。
 - やることが書かれていないか、書かれたとおりに進められなければ、変更する前に私に確認する。
 - 書かれた範囲だけを変更し、テストなどで確かめる。コミットと push はしない。
 - 最後に、TIMELINE.md の末尾に `- YYYY-MM-DD 内容` の形で、やったことを1行足す。書かれていたこととの違いや、できなかったことも短く入れる。前の行は直さない。",
-    ),
-    (
-        "refine",
-        "推敲する",
-        "\
+    },
+    Action {
+        name: "refine",
+        description: "推敲する",
+        prompt: "\
 NOTE.md と ARTIFACT.md を推敲して、簡潔にしてください。必要な情報は残し、いらない情報を落とします。
 - 残すもの: 決定とその理由、これからやること、後で使う事実、数値、パス、コマンド、URL。迷うものも残す。
 - 落とすもの: 重複、古くなった内容、済んだ経緯、なくても分かる説明。長い言い回しは短くする。
+- 見出しは15字くらいまでに縮める。日付や括弧の補足は外し、要るものは本文に移す。本文の補足や出典は脚注にしてよい(本文に `[^1]`、文書の末尾に `[^1]: 補足`)。
 - 意味は変えず、新しい内容を足さない。チェックリストの項目とチェック、私が書いた項目は残す。
 - ARTIFACT.md は、それだけを読んで作業を進められる具体さを保つ。
 - 書いてある作業や手順は、文章として直すだけで、実行しない。
 - 確認を求めずに書き換え、落とした内容を最後に短く伝える。ほかのファイルは変更しない。",
-    ),
-    (
-        "review",
-        "レビューする",
-        "\
+    },
+    Action {
+        name: "review",
+        description: "レビューする",
+        prompt: "\
 README.md の goal に照らして、NOTE.md と ARTIFACT.md をレビューしてください。
 - 見るところ: 事実の誤り、根拠のない断定、矛盾、抜けている観点、goal からのずれ、もっとよい案。
 - 事実は、README.md の lookup にあるディレクトリの中身と照らし合わせる。確かめられなかったものは、そう書く。
-- 大事な順に番号を付け、どこが、なぜ問題で、どうするとよいかを短く書く。細かい言い回しや好みの問題は挙げない。問題がなければ、ないとだけ書く。
-- 返事はそのまま相談相手に渡すので、前置きを付けず、指摘だけを書く。ファイルは変更しない。",
-    ),
+- 挙げるのは、これからの判断や作業が変わるものだけを、大事な順に3つまで。済んだ作業の記録が今と合わないこと、細かい言い回し、好みの問題は挙げない。
+- 番号を付け、1つを100字以内にする。「何が問題か。どう直すか。」だけを書き、根拠、確かめた手順、括弧の補足、見出し、入れ子の箇条書きは書かない。
+- 問題がなければ、ないとだけ書く。返事はそのまま相談相手に渡すので、前置きも付けない。ファイルは変更しない。",
+    },
 ];
 
 /// サブコマンドのように `:` なしで打て、会話をする action か。ほかは、やり取りをせずに終わるまで任せる。
@@ -87,107 +96,13 @@ fn parse_label(word: &str) -> Option<&str> {
         .or_else(|| is_command(word).then_some(word))
 }
 
-pub fn builtin(name: &str) -> Option<db::Action> {
-    let (name, description, prompt) = BUILTIN.into_iter().find(|(n, _, _)| *n == name)?;
-    Some(db::Action {
-        name: name.to_string(),
-        description: description.to_string(),
-        prompt: prompt.to_string(),
-    })
+pub fn find(name: &str) -> Option<Action> {
+    ACTIONS.into_iter().find(|a| a.name == name)
 }
 
-#[derive(Subcommand)]
-pub enum ActionCmd {
-    /// Add an action
-    Add {
-        name: Option<String>,
-        #[arg(short, long)]
-        description: Option<String>,
-    },
-    /// Edit an action (pick from the list without a name)
-    Edit { name: Option<String> },
-    /// List actions
-    Ls,
-    /// Remove an action (a built-in one is reset to its default)
-    Rm { name: String },
-}
-
-pub fn manage(cmd: ActionCmd) -> Res {
-    let db = db::Db::open()?;
-    match cmd {
-        ActionCmd::Add { name, description } => add(&db, name, description)?,
-        ActionCmd::Edit { name } => edit(&db, name)?,
-        ActionCmd::Ls => return print_all(&db),
-        ActionCmd::Rm { name } => {
-            let removed = db.remove_action(&name)?;
-            match (removed, builtin(&name).is_some()) {
-                (true, true) => println!("Reset '{name}' to default"),
-                (true, false) => println!("Removed '{name}'"),
-                (false, true) => {
-                    return Err(format!("'{name}' is built-in and cannot be removed"));
-                }
-                (false, false) => return Err(format!("Action '{name}' not found")),
-            }
-        }
-    }
-    Ok(0)
-}
-
-fn add(db: &db::Db, name: Option<String>, description: Option<String>) -> Result<(), String> {
-    if let Some(name) = &name {
-        db::validate_action_name(name)?;
-        if db.get_action(name)?.is_some() {
-            return Err(format!(
-                "Action '{name}' already exists. Use: memm action edit {name}"
-            ));
-        }
-    }
-    term::require_terminal()?;
-    let Some(name) = name.or_else(ui::ask_action_name) else {
-        return Ok(());
-    };
-    let Some(description) = description.or_else(|| ui::ask_description("")) else {
-        return Ok(());
-    };
-    let Some(prompt) = ui::ask_prompt("") else {
-        return Ok(());
-    };
-    db.upsert_action(&name, &description, &prompt)?;
-    ui::done(&format!("added {name}"));
-    ui::guide(&format!("memm {}", label(&name)));
-    Ok(())
-}
-
-fn edit(db: &db::Db, name: Option<String>) -> Result<(), String> {
-    let action = match name {
-        Some(name) => db
-            .get_action(&name)?
-            .ok_or_else(|| format!("Action '{name}' not found"))?,
-        None => {
-            let mut actions = db.list_actions()?;
-            term::require_terminal()?;
-            let Some(i) = ui::select_action(&actions) else {
-                return Ok(());
-            };
-            actions.swap_remove(i)
-        }
-    };
-    term::require_terminal()?;
-    ui::detail("name", &action.name);
-    let Some(description) = ui::ask_description(&action.description) else {
-        return Ok(());
-    };
-    let Some(prompt) = ui::ask_prompt(&action.prompt) else {
-        return Ok(());
-    };
-    db.upsert_action(&action.name, &description, &prompt)?;
-    ui::done(&format!("updated {}", action.name));
-    Ok(())
-}
-
-fn print_all(db: &db::Db) -> Res {
-    for a in db.list_actions()? {
-        println!("{:<16} {}", label(&a.name), term::plain(&a.description));
+fn print_all() -> Res {
+    for a in ACTIONS {
+        println!("{:<16} {}", label(a.name), a.description);
     }
     Ok(0)
 }
@@ -200,13 +115,10 @@ pub fn run(args: &[String]) -> Res {
     let Some(name) = parse_label(first) else {
         return Err(format!("unknown command '{first}'"));
     };
-    let db = db::Db::open()?;
     if name.is_empty() {
-        return print_all(&db);
+        return print_all();
     }
-    let action = db
-        .get_action(name)?
-        .ok_or_else(|| format!("Action '{name}' not found. See: memm :"))?;
+    let action = find(name).ok_or_else(|| format!("Action '{name}' not found. See: memm :"))?;
 
     let (recreate, note) = split_args(&args[1..]);
     if recreate && name != DISCUSS && name != APPLY {
@@ -225,8 +137,7 @@ pub fn run(args: &[String]) -> Res {
         if recreate {
             return Err(format!("{RECREATE} cannot be used inside an agent"));
         }
-        launch::note_talk_inside(name);
-        let prompt = launch::with_note(&action.prompt, note.as_deref());
+        let prompt = launch::with_note(action.prompt, note.as_deref());
         println!("{}", launch::action_request(&prompt));
         return Ok(0);
     }
@@ -246,8 +157,8 @@ pub fn run(args: &[String]) -> Res {
     let dir = project::dir(&project);
     launch::prepare(&cfg, &dir, &project);
     let talk = launch::Talk {
-        name: action.name,
-        prompt: action.prompt,
+        name: action.name.to_string(),
+        prompt: action.prompt.to_string(),
         note,
         recreate,
         back: false,

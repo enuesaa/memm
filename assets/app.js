@@ -2,12 +2,51 @@
 const tabs = [...document.querySelectorAll('nav a')];
 const docs = [...document.querySelectorAll('main > section')];
 
+// 開いている文書の見出しを、本文の左に並べる。URL の # はタブが使うので、リンクにはしない
+const toc = document.createElement('ul');
+toc.className = 'toc';
+document.querySelector('main').prepend(toc);
+let marks = [];
+
+function outline(doc) {
+  const heads = [...doc.querySelectorAll('h2, h3')];
+  marks = heads.length < 2 ? [] : heads.map((head) => {
+    const button = document.createElement('button');
+    const title = head.cloneNode(true);
+    for (const mark of title.querySelectorAll('.footnote-reference')) mark.remove();
+    button.textContent = title.textContent;
+    button.addEventListener('click', () => head.scrollIntoView());
+    const item = document.createElement('li');
+    item.className = head.localName;
+    item.append(button);
+    return { head, button };
+  });
+  toc.replaceChildren(...marks.map(({ button }) => button.parentElement));
+  follow();
+}
+
+// 画面の上の方にある見出しを、読んでいる所とみなす
+function follow() {
+  const now = marks.findLast(({ head }) => head.getBoundingClientRect().top < 120);
+  for (const mark of marks) {
+    if (mark === now) mark.button.setAttribute('aria-current', 'true');
+    else mark.button.removeAttribute('aria-current');
+  }
+  // 目次が長いときは、目次の中だけを送る
+  const button = now?.button;
+  if (!button) return;
+  const [box, line] = [toc.getBoundingClientRect(), button.getBoundingClientRect()];
+  if (line.top < box.top || line.bottom > box.bottom) toc.scrollTop += line.top - box.top - box.height / 2;
+}
+addEventListener('scroll', follow, { passive: true });
+
 function show(index) {
   docs.forEach((d, i) => { d.hidden = i !== index; });
   tabs.forEach((t, i) => {
     if (i === index) t.setAttribute('aria-current', 'page');
     else t.removeAttribute('aria-current');
   });
+  outline(docs[index]);
 }
 
 // 開いているタブは URL の # の後ろに持つ。再読み込みしても、同じタブに戻れる
@@ -37,6 +76,28 @@ for (const a of document.querySelectorAll('article a, section a')) {
   }
 }
 
+// 脚注は、押した番号のそばに開く。文書の末尾まで移らずに読める
+const note = document.createElement('article');
+note.className = 'note';
+note.popover = 'auto';
+document.body.append(note);
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('.footnote-reference a');
+  if (!a) return;
+  e.preventDefault();
+  const id = decodeURIComponent(a.getAttribute('href').slice(1));
+  const found = [...a.closest('article, section').querySelectorAll('.footnote-definition')].find((d) => d.id === id);
+  if (!found) return;
+  note.replaceChildren(...found.cloneNode(true).childNodes);
+  note.querySelector('.footnote-definition-label')?.remove();
+  note.showPopover();
+  const at = a.getBoundingClientRect();
+  const below = at.bottom + 6;
+  note.style.left = `${Math.max(12, Math.min(at.left, innerWidth - note.offsetWidth - 12))}px`;
+  note.style.top = `${below + note.offsetHeight < innerHeight ? below : at.top - note.offsetHeight - 6}px`;
+});
+addEventListener('scroll', () => note.hidePopover(), { passive: true });
+
 // 履歴が増えると、終わったときに自分でタブを閉じられない。タブの切り替えは、今の履歴を置き換える
 document.addEventListener('click', (e) => {
   const a = e.target.closest('a');
@@ -60,6 +121,7 @@ function gone() {
 // 押し間違いで終了しないよう、2回目で終了する。ほかを押したら元に戻す
 function confirmTwice(button, { idle, hover, busy }, send) {
   let asked = false;
+  button.style.width = `${button.offsetWidth}px`; // 文字が変わっても、並びを動かさない
   const relabel = () => {
     if (button.disabled) return;
     const aimed = button.matches(':hover, :focus-visible');
@@ -91,21 +153,36 @@ function confirmTwice(button, { idle, hover, busy }, send) {
 }
 
 if (stop) {
-  confirmTwice(stop, { idle: 'running', hover: 'stop', busy: 'stopping…' },
+  confirmTwice(stop, { idle: stop.textContent, hover: 'stop', busy: stop.textContent },
     () => fetch(`/api/stop?${stop.dataset.talk}`, { method: 'POST' }));
 }
 
-// 会話はそのままで、裏で実行する。終わると状態が変わり、再読み込みされる
-for (const button of bar.querySelectorAll('.run[data-action]')) {
+// 会話を終わらせて実行し、終わったら戻る。戻ったときに、返事を開いて見せる
+for (const button of bar.querySelectorAll('.run')) {
   button.addEventListener('click', async () => {
     button.disabled = true;
+    const { talk, action } = button.dataset;
     try {
-      await fetch(`/api/run?${button.dataset.action}`, { method: 'POST' });
+      const r = await fetch(`/api/run?${talk}&${action}`, { method: 'POST' });
+      if (r.ok) sessionStorage.setItem('open', `result-${action}`);
       location.reload();
     } catch (e) {
       gone();
     }
   });
+}
+
+// 再読み込みの前に開いていたものを、開き直す。返事は、できるまで待つ
+const opened = document.getElementById(sessionStorage.getItem('open') ?? '');
+if (opened) {
+  sessionStorage.removeItem('open');
+  opened.showPopover();
+}
+
+function reload() {
+  const open = document.querySelector(':popover-open');
+  if (open?.id) sessionStorage.setItem('open', open.id);
+  location.reload();
 }
 
 for (const button of bar.querySelectorAll('.copy')) {
@@ -130,7 +207,7 @@ setInterval(async () => {
     if (now === shown || exit.disabled) return;
     // 履歴や返事を読んでいる間は、会話が変わったときだけ再読み込みする
     const reading = document.querySelector(':popover-open');
-    if (!reading || now.split('\n')[0] !== shown.split('\n')[0]) location.reload();
+    if (!reading || now.split('\n')[0] !== shown.split('\n')[0]) reload();
   } catch (e) {
     // 一度つながらないだけでは閉じない。終了を頼んだ後なら、すぐに閉じる
     failures += 1;

@@ -1,9 +1,8 @@
 //! 利用者とのやりとり。何を聞き、何を見せるか。色は theme、描画は term / picker / input が持つ。
 
 use crate::action;
+use crate::action::Action;
 use crate::config::{self, Config};
-use crate::db;
-use crate::editor::Editor;
 use crate::frontmatter;
 use crate::input::{Input, parse_yes_no};
 use crate::picker;
@@ -73,10 +72,6 @@ fn labeled(label: &str, value: &str, color: Color) {
         span(&label_cell(label), theme::fg(DIM)),
         span(value, theme::fg(color)),
     ]));
-}
-
-pub fn detail(label: &str, value: &str) {
-    labeled(label, value, SUB);
 }
 
 /// 済んだ質問を1行で残す。`none` は、答えがないときに代わりに出す文字。
@@ -174,63 +169,23 @@ fn ask(label: &str, input: Input) -> Option<String> {
     answer
 }
 
-pub fn ask_action_name() -> Option<String> {
-    let input = Input::new("name", "review", |s| {
-        db::validate_action_name(s)?;
-        match db::Db::open()?.get_action(s)? {
-            Some(_) => Err(format!("'{s}' already exists")),
-            None => Ok(()),
-        }
-    });
-    ask("name", input)
-}
-
-pub fn ask_description(current: &str) -> Option<String> {
-    let input = Input::new("description", "empty to skip", |_| Ok(())).with_value(current);
-    ask("description", input)
-}
-
-/// 複数行のプロンプトを書かせる。
-pub fn ask_prompt(current: &str) -> Option<String> {
-    let answer = term::run(Editor::new("prompt", "what the agent should do", current));
-    let shown = answer.as_deref().map(|p| {
-        let more = match p.lines().count() {
-            1 => String::new(),
-            n => format!(" ({n} lines)"),
-        };
-        let (width, _) = term::size();
-        let room = width.saturating_sub(term::label_indent("prompt") + more.len());
-        let first = p.lines().next().unwrap_or_default();
-        format!("{}{more}", truncate_width(first, room))
-    });
-    answered("prompt", shown.as_deref(), "canceled");
-    answer
-}
-
-pub fn select_action(actions: &[db::Action]) -> Option<usize> {
-    let items: Vec<picker::Item> = actions
-        .iter()
-        .map(|a| picker::Item::new(&a.name, "", &a.description))
-        .collect();
-    picker::pick_one(&items, 0, &[])
-}
-
 pub enum Next {
-    Action(db::Action),
+    Action(Action),
     /// 前の相談を忘れて、新しい相談を始める
     Recreate,
 }
 
 /// プロジェクトを開いたときと、ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
 /// 相談、`:` の付く action、そのほかの3つに分けて並べる。
-pub fn select_next(actions: Vec<db::Action>) -> Option<Next> {
-    let row = |a: db::Action| {
-        let item = picker::Item::new(&action::label(&a.name), "", &a.description);
+pub fn select_next() -> Option<Next> {
+    let row = |a: Action| {
+        let item = picker::Item::new(&action::label(a.name), "", a.description);
         (item, Some(Next::Action(a)))
     };
     let fixed = |name, about, next| (picker::Item::new(name, "", about), next);
-    let (discuss, others): (Vec<_>, Vec<_>) =
-        actions.into_iter().partition(|a| a.name == action::DISCUSS);
+    let (discuss, others): (Vec<_>, Vec<_>) = action::ACTIONS
+        .into_iter()
+        .partition(|a| a.name == action::DISCUSS);
     let (apply, others): (Vec<_>, Vec<_>) =
         others.into_iter().partition(|a| a.name == action::APPLY);
 
