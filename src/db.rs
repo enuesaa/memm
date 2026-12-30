@@ -12,8 +12,6 @@ pub struct Action {
 pub struct Session {
     pub agent: String,
     pub id: String,
-    /// 会話の外でファイルが変わったので、続けるときに読み直させる
-    pub stale: bool,
 }
 
 pub struct Db {
@@ -59,7 +57,6 @@ impl Db {
                 action  TEXT NOT NULL,
                 agent   TEXT NOT NULL,
                 id      TEXT NOT NULL,
-                stale   INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (project, action)
             );",
         )
@@ -131,13 +128,12 @@ impl Db {
     }
 
     pub fn session(&self, project: &str, action: &str) -> Result<Option<Session>, String> {
-        let sql = "SELECT agent, id, stale FROM sessions WHERE project = ?1 AND action = ?2";
+        let sql = "SELECT agent, id FROM sessions WHERE project = ?1 AND action = ?2";
         self.conn
             .query_row(sql, params![project, action], |r| {
                 Ok(Session {
                     agent: r.get(0)?,
                     id: r.get(1)?,
-                    stale: r.get(2)?,
                 })
             })
             .optional()
@@ -155,14 +151,6 @@ impl Db {
         self.execute(
             "INSERT OR REPLACE INTO sessions (project, action, agent, id) VALUES (?1, ?2, ?3, ?4)",
             params![project, action, agent, id],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_stale(&self, project: &str, action: &str, stale: bool) -> Result<(), String> {
-        self.execute(
-            "UPDATE sessions SET stale = ?3 WHERE project = ?1 AND action = ?2",
-            params![project, action, stale],
         )?;
         Ok(())
     }
@@ -232,7 +220,7 @@ mod tests {
             let actions = db.list_actions().unwrap();
             actions.into_iter().map(|a| a.name).collect()
         };
-        assert_eq!(names(&db), ["discuss", "apply", "aaa"]);
+        assert_eq!(names(&db), ["discuss", "apply", "refine", "aaa"]);
         assert_eq!(db.get_action("apply").unwrap().unwrap().prompt, "y");
         assert!(db.remove_action("apply").unwrap());
         assert_ne!(db.get_action("apply").unwrap().unwrap().prompt, "y");
@@ -245,12 +233,11 @@ mod tests {
         let db = db();
         db.set_session("a", "discuss", "claude", "1").unwrap();
         db.set_session("a", "apply", "claude", "2").unwrap();
-        db.set_stale("a", "discuss", true).unwrap();
-        let get = |action| db.session("a", action).unwrap().map(|s| (s.id, s.stale));
-        assert_eq!(get("discuss"), Some(("1".into(), true)));
-        assert_eq!(get("apply"), Some(("2".into(), false)));
+        let get = |action| db.session("a", action).unwrap().map(|s| s.id);
+        assert_eq!(get("discuss"), Some("1".into()));
+        assert_eq!(get("apply"), Some("2".into()));
         db.set_session("a", "discuss", "claude", "3").unwrap();
-        assert_eq!(get("discuss"), Some(("3".into(), false)));
+        assert_eq!(get("discuss"), Some("3".into()));
         assert_eq!(db.session("b", "discuss").unwrap(), None);
         db.forget_project("a").unwrap();
         assert_eq!((get("discuss"), get("apply")), (None, None));

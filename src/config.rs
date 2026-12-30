@@ -39,14 +39,14 @@ pub fn validate_key(key: &str) -> Result<(), String> {
             .strip_prefix("agents.")
             .and_then(|r| r.rsplit_once('.'))
             .is_some_and(|(name, field)| {
-                valid_agent_name(name) && (field == "new" || field == "resume")
+                valid_agent_name(name) && ["new", "resume", "run"].contains(&field)
             }),
     };
     if ok {
         Ok(())
     } else {
         Err(format!(
-            "Unknown key '{key}'. Keys: editor, agent, agents.<name>.new, agents.<name>.resume, lookup.roots, web.port"
+            "Unknown key '{key}'. Keys: editor, agent, agents.<name>.new, agents.<name>.resume, agents.<name>.run, lookup.roots, web.port"
         ))
     }
 }
@@ -79,6 +79,11 @@ impl Config {
             put(format!("agents.{name}.new"), new);
             put(format!("agents.{name}.resume"), resume);
         }
+        // やり取りをせずに終わる起動。ほかのエージェントは確かめていないので、既定値を持たない
+        put(
+            "agents.claude.run".into(),
+            "claude -p --permission-mode acceptEdits",
+        );
         for (k, v) in overrides {
             if validate_key(k).is_ok() {
                 map.insert(k.clone(), (v.clone(), false));
@@ -133,7 +138,7 @@ impl Config {
         names.map(String::from).collect()
     }
 
-    /// 起動コマンド。`field` は "new" か "resume"。使う方だけを要求する。
+    /// 起動コマンド。`field` は "new" か "resume" か "run"。使う方だけを要求する。
     pub fn agent_cmd(&self, field: &str) -> Result<String, String> {
         let name = self.agent_name();
         self.get(&format!("agents.{name}.{field}"))
@@ -323,7 +328,7 @@ mod tests {
             "agents.new",
             "agents..new",
             "agents.a.b.new",
-            "agents.kiro.run",
+            "agents.kiro.stop",
         ] {
             assert!(validate_key(bad).is_err(), "{bad}");
         }

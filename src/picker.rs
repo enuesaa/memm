@@ -72,16 +72,14 @@ pub fn pick_one(items: &[Item], cursor: usize, gaps: &[usize]) -> Option<usize> 
     }
 }
 
-/// 複数選ばせる。`label` があれば左に出し、一覧は値の桁から始める。`checked` は初めから選んでおく。
+/// 複数選ばせる。`label` があれば左に出し、一覧は値の桁から始める。
 pub fn pick_many(
     items: &[Item],
     label: Option<&str>,
-    checked: &[usize],
     enter_takes_cursor: bool,
 ) -> Option<Vec<usize>> {
     let mut st = State::new(items, Mode::Many { enter_takes_cursor }, page_for(items));
     st.label = label.map(String::from);
-    st.checked = checked.iter().copied().collect();
     match term::run(st)? {
         Picked::Many(v) => Some(v),
         _ => None,

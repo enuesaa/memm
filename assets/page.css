@@ -48,20 +48,23 @@ body[data-state="gone"] { --bar: 0px; }
 body[data-state="gone"] :is(#status, .exit) { display: none; }
 #status:empty { display: none; }
 body:has(> #status:empty) { --bar: 0px; }
-#status p { overflow: hidden; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
+#status p { flex: 1; overflow: hidden; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
 #status.live p { color: #fff; font-size: 20px; font-weight: 700; }
 
 /* 文字が変わっても幅は動かさない */
 .stop { flex: none; width: 112px; height: 34px; padding: 0; border: 0; border-radius: 10px; background: var(--live-line); color: #fff; font-size: 16px; font-weight: 700; line-height: 34px; }
 .stop:hover { background: var(--live-hover); }
 .stop.asked { background: var(--live-ask); }
+.run { flex: none; height: 34px; padding: 0 14px; border: 0; border-radius: 10px; background: none; color: var(--live-text); font-size: 14px; }
+.run:hover { background: var(--live-line); }
+.run:disabled { background: none; opacity: .5; cursor: default; }
 .stop:disabled { background: none; color: var(--live-text); cursor: default; }
 
 /* README を一番上に大きく置く。本文は常に画面の中央で、frontmatter はその右 */
 header {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 720px) minmax(0, 1fr);
-  padding: 72px 0 56px;
+  padding: 24px 0 32px;
 }
 header article { grid-column: 2; min-width: 0; padding: 0 24px; font-size: 18px; }
 header article h1 { font-size: 40px; line-height: 1.3; }
@@ -159,7 +162,6 @@ button:hover { background: var(--line); }
 
 /* 右に置く幅がなければ、README の下に回す */
 @media (max-width: 1240px) {
-  header { padding: 48px 0 32px; }
   header aside { grid-column: 2; max-width: none; padding: 16px 24px 0; }
 }
 

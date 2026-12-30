@@ -28,36 +28,15 @@ fn yaml_quote(s: &str) -> String {
 }
 
 pub fn readme(name: &str, dirs: &[String]) -> String {
-    let entries: Vec<DirEntry> = dirs.iter().map(|d| DirEntry::new(d)).collect();
-    let lookup = lookup_yaml(&entries);
-    format!("---\ngoal: \"\"\n{lookup}{MANAGED}---\n\n# {name}\n")
-}
-
-fn lookup_yaml(entries: &[DirEntry]) -> String {
-    if entries.is_empty() {
-        return "lookup: []\n".to_string();
-    }
-    let mut out = String::from("lookup:\n");
-    for e in entries {
-        out.push_str(&format!("  - path: {}\n", yaml_quote(&e.path)));
-        if let Some(note) = &e.note {
-            out.push_str(&format!("    note: {}\n", yaml_quote(note)));
-        }
-    }
-    out
-}
-
-/// lookup を置き換える。残るディレクトリの note は引き継ぐ。
-pub fn set_lookup(text: &str, dirs: &[String]) -> Result<String, String> {
-    let mut old = parse(text)?.dirs.unwrap_or_default();
-    let entries: Vec<DirEntry> = dirs
+    let paths: String = dirs
         .iter()
-        .map(|d| match old.iter().position(|e| e.path == *d) {
-            Some(i) => old.swap_remove(i),
-            None => DirEntry::new(d),
-        })
+        .map(|d| format!("  - path: {}\n", yaml_quote(d)))
         .collect();
-    replace_keys(text, &["lookup", "lookupDirs"], &lookup_yaml(&entries))
+    let lookup = match paths.is_empty() {
+        true => "lookup: []\n".to_string(),
+        false => format!("lookup:\n{paths}"),
+    };
+    format!("---\ngoal: \"\"\n{lookup}{MANAGED}---\n\n# {name}\n")
 }
 
 /// 本文の末尾に段落として足す。空なら何もしない。
@@ -74,24 +53,6 @@ pub fn append_body(text: &str, paragraph: &str) -> String {
 #[derive(Deserialize, Default, Debug)]
 pub struct Meta {
     pub goal: Option<String>,
-    /// lookupDirs は以前の名前
-    #[serde(rename = "lookup", alias = "lookupDirs")]
-    pub dirs: Option<Vec<DirEntry>>,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct DirEntry {
-    pub path: String,
-    pub note: Option<String>,
-}
-
-impl DirEntry {
-    fn new(path: &str) -> DirEntry {
-        DirEntry {
-            path: path.to_string(),
-            note: None,
-        }
-    }
 }
 
 /// 開始の `---` の行と、その後ろに分ける。Windows のエディタが付ける BOM と CRLF も受け付ける。
@@ -229,6 +190,13 @@ mod tests {
         append_body(&readme(name, &[]), first.unwrap_or(""))
     }
 
+    fn paths(text: &str) -> Vec<String> {
+        let fm: serde_yaml::Value = serde_yaml::from_str(split(text).0.unwrap()).unwrap();
+        let dirs = fm["lookup"].as_sequence().unwrap().iter();
+        dirs.map(|d| d["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     /// 管理キーが YAML として読めるか。
     fn assert_managed(text: &str) {
         let fm: serde_yaml::Value = serde_yaml::from_str(split(text).0.unwrap()).unwrap();
@@ -253,7 +221,7 @@ mod tests {
         let crlf = "---\r\nlookupDirs:\r\n  - path: ~/a\r\nfiles:\r\n  OLD.md: x\r\n---\r\n\r\n# t\r\n\r\n本文\r\n";
         for text in [crlf.to_string(), format!("\u{feff}{crlf}")] {
             let new = apply_managed(&text).unwrap();
-            assert_eq!(parse(&new).unwrap().dirs.unwrap()[0].path, "~/a");
+            assert_eq!(paths(&new), ["~/a"]);
             assert_eq!(first_body_line(&new).as_deref(), Some("本文"));
             assert!(!new.contains("OLD.md"));
             assert_eq!(new.matches('\n').count(), new.matches("\r\n").count());
@@ -272,31 +240,15 @@ mod tests {
 
     #[test]
     fn empty_frontmatter_is_default() {
-        assert!(parse("---\n---\n# x\n").unwrap().dirs.is_none());
-        assert!(parse("# x\n").unwrap().dirs.is_none());
-        assert!(parse("---\nlookupDirs: 1\n---\n").is_err());
-    }
-
-    #[test]
-    fn lookup_is_replaced_in_place() {
-        let old = "---\ngoal: p\nlookup:\n- path: ~/a\n  note: \"n: 1\"\n- path: ~/b\nother: 1\n---\n\n# t\n\n本文\n";
-        let dirs = ["~/c d".to_string(), "~/a".to_string()];
-        let new = set_lookup(old, &dirs).unwrap();
-        assert_eq!(
-            new,
-            "---\ngoal: p\nlookup:\n  - path: \"~/c d\"\n  - path: \"~/a\"\n    note: \"n: 1\"\nother: 1\n---\n\n# t\n\n本文\n"
-        );
-        let none = set_lookup(&new, &[]).unwrap();
-        assert!(none.contains("goal: p\nlookup: []\nother: 1\n"));
-        assert!(set_lookup("---\nlookup: 1\n---\n", &dirs).is_err());
-        assert!(set_lookup("---\nfoo\n", &dirs).is_err());
+        assert!(parse("---\n---\n# x\n").unwrap().goal.is_none());
+        assert!(parse("# x\n").unwrap().goal.is_none());
+        assert!(parse("---\ngoal: [\n---\n").is_err());
     }
 
     #[test]
     fn old_names_are_converted() {
         let old =
             "---\nlookupDirs:\n  - path: ~/a\n    note: n\nforAgents: x\n---\n\nlookupDirs: 本文\n";
-        assert_eq!(parse(old).unwrap().dirs.unwrap()[0].path, "~/a");
         let new = apply_managed(old).unwrap();
         assert!(new.starts_with("---\nlookup:\n  - path: ~/a\n    note: n\nfiles:\n"));
         assert!(new.ends_with("---\n\nlookupDirs: 本文\n") && !new.contains("forAgents"));
@@ -306,9 +258,7 @@ mod tests {
     fn readme_with_lookup_dirs() {
         let dirs = vec!["~/repos/memm".to_string(), "~/a: b #c \"q\"".to_string()];
         let t = readme("x", &dirs);
-        let m: Meta = parse(&t).unwrap();
-        let paths: Vec<String> = m.dirs.unwrap().into_iter().map(|d| d.path).collect();
-        assert_eq!(paths, dirs);
+        assert_eq!(paths(&t), dirs);
         // 管理キーの上書きで lookup が消えない
         assert_eq!(apply_managed(&t).unwrap(), t);
         assert_eq!(first_body_line(&t), None);
@@ -317,7 +267,7 @@ mod tests {
     #[test]
     fn comments_inside_a_value_are_removed_with_it() {
         let old = "---\nlookup:\n  - path: ~/a\n# 一時\n\n  - path: ~/b\n# 次の説明\nother: 1\nfiles:\n  A.md: x\n# c\n  OLD.md: y\n---\n";
-        let new = set_lookup(old, &["~/a".to_string()]).unwrap();
+        let new = replace_keys(old, &["lookup"], "lookup:\n  - path: \"~/a\"\n").unwrap();
         assert!(new.starts_with("---\nlookup:\n  - path: \"~/a\"\n# 次の説明\nother: 1\n"));
         assert!(!apply_managed(&new).unwrap().contains("OLD.md"));
     }
@@ -338,8 +288,7 @@ mod tests {
     #[test]
     fn template_frontmatter_is_valid() {
         let text = readme_with("x", None);
-        let m: Meta = parse(&text).unwrap();
-        assert!(m.dirs.unwrap().is_empty());
+        assert!(paths(&text).is_empty());
         assert_managed(&text);
     }
 

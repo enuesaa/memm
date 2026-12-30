@@ -1,21 +1,19 @@
-use crate::action::{APPLY, DISCUSS};
+use crate::action::{self, APPLY, DISCUSS};
 use crate::config::{Config, SESSION};
 use crate::db::{Db, Session};
 use crate::{project, term, ui, web};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// エージェントに渡す環境変数。値はプロジェクト名。
 const PROJECT_ENV: &str = "MEMM_PROJECT";
-
-const REREAD: &str = "\
-この会話の外で、作業の実行か、lookup の変更がありました。\
-README.md、ARTIFACT.md、NOTE.md、TIMELINE.md を読み直して、続けてください。";
 
 const HEARING_PROMPT: &str = "\
 あなたは聞き取り係です。私が話す内容(音声入力)を、このディレクトリの README.md に書き取ってください。
@@ -29,16 +27,6 @@ const HEARING_PROMPT: &str = "\
 
 const HEARING_FIRST: &str =
     "最初の返事は「どうぞ話してください。何のためかも教えてください」だけにする。";
-
-const HEARING_AGAIN: &str = "\
-これは聞き取りの続きです。下の本文と goal は、前に私が話した内容です。これを土台に直してください。
-- 話した内容に合わせて、足すか直す。触れなかった部分は残し、いらないと言われたものだけ消す。
-- 食い違うときは、新しく話した方に合わせる。
-- goal は、変わったときだけ直す。話に出なくても聞かない。
-- つぎはぎにせず、1つの文章として読めるように整える。
-最初の返事は「前の内容をもとに直します。変えたいことや足したいことを話してください」だけにする。
-
-今の本文:";
 
 /// 新規起動のコマンドが見つかるか。プロジェクトを作る前に確かめる。
 pub fn check(cfg: &Config) -> Result<(), String> {
@@ -61,26 +49,18 @@ pub fn check(cfg: &Config) -> Result<(), String> {
 }
 
 /// 聞き取り用のエージェントを新規セッションで起動する。README に書き終えたら終了させる。
-/// もう書いてあれば、それを土台に直させる。内容が変わったら true。
-pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<bool, String> {
+pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<(), String> {
     let cmdline = cfg.agent_cmd("new")?;
-    let before = project::heard(project);
-    let (frontmatter, body) = project::readme_parts(project)?;
-    let then = match before {
-        Some(_) => format!("{HEARING_AGAIN}\n{}", body.trim()),
-        None => HEARING_FIRST.to_string(),
-    };
     let prompt = format!(
-        "{HEARING_PROMPT}\n{then}\n\n今の README.md の frontmatter:\n{}",
-        frontmatter.trim_end()
+        "{HEARING_PROMPT}\n{HEARING_FIRST}\n\n今の README.md の frontmatter:\n{}",
+        project::frontmatter(project)?.trim_end()
     );
     // 続けて書き直すことがあるので、内容が落ち着くまで待つ
-    // やり直しでは本文と goal が初めからあり、片方だけ書いた状態を見分けられないので、長めに待つ
-    let settle = Duration::from_secs(if before.is_some() { 8 } else { 3 });
+    let settle = Duration::from_secs(3);
     let mut seen = None;
     let mut since = Instant::now();
     let written = || {
-        let now = project::heard(project).filter(|text| before.as_ref() != Some(text));
+        let now = project::heard(project);
         if now != seen {
             (seen, since) = (now, Instant::now());
         }
@@ -89,8 +69,8 @@ pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<bool, String> {
     // 番号で戻れないエージェントが、聞き取りの会話を続きとみなさないようにする
     record_talk(project, "");
     let cmdline = cmdline.replace(SESSION, &new_session_id()?);
-    converse_once(&cmdline, Some(&prompt), dir, project, written)?;
-    Ok(project::heard(project) != before)
+    converse_once(command(&cmdline, Some(&prompt), dir, project)?, written)?;
+    Ok(())
 }
 
 enum Ended {
@@ -101,15 +81,9 @@ enum Ended {
 }
 
 /// エージェントを動かし、終わるか、`stop` が true になるまで待つ。
-fn converse_once(
-    cmdline: &str,
-    prompt: Option<&str>,
-    dir: &Path,
-    project: &str,
-    mut stop: impl FnMut() -> bool,
-) -> Result<Ended, String> {
-    let failed = |e: std::io::Error| format!("Failed to run '{cmdline}': {e}");
-    let mut cmd = command(cmdline, prompt, dir, project)?;
+fn converse_once(mut cmd: Command, mut stop: impl FnMut() -> bool) -> Result<Ended, String> {
+    let prog = cmd.get_program().to_string_lossy().into_owned();
+    let failed = |e: std::io::Error| format!("Failed to run '{prog}': {e}");
     let screen = term::Screen::save();
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -212,6 +186,8 @@ pub struct Talk {
     pub note: Option<String>,
     /// 前の会話を忘れて、新しく始める
     pub recreate: bool,
+    /// やり取りをしない action が終わったら、`discuss` に戻る
+    pub back: bool,
 }
 
 impl Talk {
@@ -220,17 +196,32 @@ impl Talk {
         action_request(&with_note(&self.prompt, self.note.as_deref()))
     }
 
-    /// 前の会話を続けるときに伝えること。`discuss` は、なければ黙って戻る。
-    fn message(&self, stale: bool) -> Option<String> {
-        if self.name == APPLY {
-            return Some(format!(
+    /// やり取りをせずに終わらせる起動。会話をする action や、その起動がないエージェントでは None。
+    fn quiet(&self, cfg: &Config, dir: &Path, project: &str) -> Option<Result<Command, String>> {
+        if action::is_command(&self.name) {
+            return None;
+        }
+        let cmdline = cfg.agent_cmd("run").ok()?;
+        let prompt = format!(
+            "README.md を読んでください。\n\n{}\n\nやり取りはできないので、質問せずに最後まで進めてください。",
+            self.request()
+        );
+        let cmd = command(&cmdline, Some(&prompt), dir, project);
+        Some(cmd.map(|mut cmd| {
+            cmd.stdin(Stdio::null());
+            cmd
+        }))
+    }
+
+    /// 前の会話を続けるときに伝えること。`discuss` は、補足がなければ黙って戻る。
+    fn message(&self) -> Option<String> {
+        match self.name == APPLY {
+            true => Some(format!(
                 "README.md と ARTIFACT.md を読み直してください。\n\n{}",
                 self.request()
-            ));
+            )),
+            false => self.note.clone(),
         }
-        let parts = [stale.then_some(REREAD), self.note.as_deref()];
-        let parts: Vec<&str> = parts.into_iter().flatten().collect();
-        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 }
 
@@ -250,6 +241,7 @@ pub fn discussion(recreate: bool) -> Result<Talk, String> {
         prompt: action.prompt,
         note: None,
         recreate,
+        back: false,
     })
 }
 
@@ -279,7 +271,7 @@ fn continuation(
     if session.agent != agent {
         return None;
     }
-    let message = talk.message(session.stale);
+    let message = talk.message();
     if new.contains(SESSION) && resume.contains(SESSION) {
         return Some((resume.replace(SESSION, &session.id), message));
     }
@@ -337,21 +329,90 @@ fn record_talk(project: &str, action: &str) {
     }
 }
 
+/// ビューアーから、`discuss` と並べて実行する action。
+pub struct Job {
+    pub name: String,
+    pub running: bool,
+    /// 前の実行が失敗したときの、最後の出力
+    pub error: Option<String>,
+}
+
+/// ビューアーから実行したもの。動いている間は None、失敗したら最後の出力。うまくいけば消す。
+static JOBS: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
+
+fn jobs() -> MutexGuard<'static, BTreeMap<String, Option<String>>> {
+    JOBS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// ビューアーから実行できる action。会話をするものは出さない。
+pub fn list_jobs() -> Vec<Job> {
+    if !Config::load().is_ok_and(|cfg| cfg.agent_cmd("run").is_ok()) {
+        return vec![];
+    }
+    let actions = Db::open().and_then(|db| db.list_actions());
+    let started = jobs();
+    let names = actions.unwrap_or_default().into_iter().map(|a| a.name);
+    names
+        .filter(|name| !action::is_command(name))
+        .map(|name| Job {
+            running: started.get(&name).is_some_and(Option::is_none),
+            error: started.get(&name).cloned().flatten(),
+            name,
+        })
+        .collect()
+}
+
+/// action を裏で実行する。進行中の会話には触らない。実行できないか、もう動いていれば false。
+pub fn start_job(dir: &Path, project: &str, name: &str) -> bool {
+    let action = Db::open().and_then(|db| db.get_action(name));
+    let (Ok(cfg), Ok(Some(action))) = (Config::load(), action) else {
+        return false;
+    };
+    let Some(Ok(mut cmd)) = chosen(action).quiet(&cfg, dir, project) else {
+        return false;
+    };
+    let mut started = jobs();
+    if started.get(name).is_some_and(Option::is_none) {
+        return false;
+    }
+    started.insert(name.to_string(), None);
+    let name = name.to_string();
+    std::thread::spawn(move || {
+        let error = match cmd.output() {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => {
+                let text = [out.stdout, out.stderr].concat();
+                let text = String::from_utf8_lossy(&text);
+                let last = text.lines().rfind(|l| !l.trim().is_empty());
+                Some(last.unwrap_or("failed").to_string())
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        match error {
+            Some(e) => jobs().insert(name, Some(e)),
+            None => jobs().remove(&name),
+        };
+    });
+    true
+}
+
 /// 会話を始める。利用者が終了させたら、その終了コードを返す。
 /// ビューアーから会話だけを止められたときは、次の会話を選ばせて続ける。
 /// 一覧の前の空行は、二重にならないように、呼び出す前に入れておく。
 pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<i32, String> {
     let mut talk = first;
     loop {
-        if let Ended::Exited(status) = run_talk(cfg, dir, project, &talk)? {
-            return Ok(status.code().unwrap_or(1));
-        }
+        let ended = run_talk(cfg, dir, project, &talk)?;
         if term::exiting() {
             return Ok(0);
         }
-        talk = match choose(cfg, dir, project)? {
-            Some(next) if !term::exiting() => next,
-            _ => return Ok(0),
+        talk = match ended {
+            Ended::Exited(_) if talk.back => discussion(false)?,
+            Ended::Exited(status) => return Ok(status.code().unwrap_or(1)),
+            Ended::Stopped => match choose()? {
+                Some(next) if !term::exiting() => next,
+                _ => return Ok(0),
+            },
         };
         if let Err(e) = project::refresh_frontmatter(project) {
             ui::warn(&e);
@@ -359,75 +420,39 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
     }
 }
 
-/// 次の会話を選ばせる。lookup だけを変えたら、一覧に戻る。None は終了。
-pub fn choose(cfg: &Config, dir: &Path, project: &str) -> Result<Option<Talk>, String> {
-    loop {
-        match ui::select_next(Db::open()?.list_actions()?) {
-            None => return Ok(None),
-            Some(ui::Next::Action(action)) => {
-                return Ok(Some(Talk {
-                    name: action.name,
-                    prompt: action.prompt,
-                    note: None,
-                    recreate: false,
-                }));
-            }
-            Some(ui::Next::Recreate) => return discussion(true).map(Some),
-            Some(ui::Next::Renew) => match start_over(cfg, dir, project) {
-                Ok(Redo::Heard) => return discussion(true).map(Some),
-                Ok(Redo::LookupOnly) => Db::open()?.set_stale(project, DISCUSS, true)?,
-                Ok(Redo::Canceled) => continue,
-                Ok(Redo::Unchanged) => {}
-                Err(e) => ui::warn(&e),
-            },
-        }
-        // 選び直した結果や警告を出したので、次の一覧との間を空ける
-        ui::gap();
-    }
-}
-
-enum Redo {
-    /// 何も表示せずに戻った
-    Canceled,
-    Unchanged,
-    LookupOnly,
-    /// 聞き取りをやり直した。続けて新しい議論を始める
-    Heard,
-}
-
-/// 今のプロジェクトで、lookup の選択と聞き取りをやり直す。
-fn start_over(cfg: &Config, dir: &Path, project: &str) -> Result<Redo, String> {
-    let current = project::lookup(project)?;
-    let roots = cfg.lookup_roots();
-    if roots.is_empty() {
-        ui::guide("memm config set lookup.roots \"<dir>\"");
-    }
-    let Some(dirs) = ui::select_lookup(&roots, &current) else {
-        return Ok(Redo::Canceled);
-    };
-    let changed = dirs != current;
-    if changed {
-        project::set_lookup(project, &dirs)?;
-    }
-    if ui::confirm("Redo the hearing?") && hear(cfg, dir, project)? {
-        return Ok(Redo::Heard);
-    }
-    Ok(if changed {
-        Redo::LookupOnly
-    } else {
-        Redo::Unchanged
+/// 次の会話を選ばせる。None は終了。
+pub fn choose() -> Result<Option<Talk>, String> {
+    Ok(match ui::select_next(Db::open()?.list_actions()?) {
+        None => None,
+        Some(ui::Next::Recreate) => Some(discussion(true)?),
+        Some(ui::Next::Action(action)) => Some(chosen(action)),
     })
+}
+
+/// 一覧やビューアーで選んだ action。
+fn chosen(action: crate::db::Action) -> Talk {
+    Talk {
+        back: !action::is_command(&action.name),
+        name: action.name,
+        prompt: action.prompt,
+        note: None,
+        recreate: false,
+    }
 }
 
 fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ended, String> {
     static LAST: AtomicU32 = AtomicU32::new(0);
-    let run = |cmdline: String, prompt: Option<&str>| {
+    let run = |cmd: Command| {
         let id = LAST.fetch_add(1, SeqCst) + 1;
         RUNNING.store(id, SeqCst);
-        let ended = converse_once(&cmdline, prompt, dir, project, || STOP.load(SeqCst) == id);
+        let ended = converse_once(cmd, || STOP.load(SeqCst) == id);
         RUNNING.store(0, SeqCst);
         ended
     };
+    if let Some(cmd) = talk.quiet(cfg, dir, project) {
+        record_talk(project, &talk.name);
+        return run(cmd?);
+    }
     let new = cfg.agent_cmd("new")?;
     let agent = cfg.agent_name();
     let db = Db::open()?;
@@ -438,17 +463,13 @@ fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ende
     };
     let last = db.last_talk(project)?;
     record_talk(project, &talk.name);
-    if talk.name == APPLY {
-        db.set_stale(project, DISCUSS, true)?;
-    }
     if let Some(session) = session
         && let Ok(resume) = cfg.agent_cmd("resume")
         && let Some((cmdline, message)) =
             continuation((&new, &resume), agent, &session, last.as_deref(), talk)
     {
-        db.set_stale(project, &talk.name, false)?;
         let started = Instant::now();
-        let ended = run(cmdline, message.as_deref())?;
+        let ended = run(command(&cmdline, message.as_deref(), dir, project)?)?;
         // すぐに失敗したら、続けられる会話がないとみなす
         let failed = matches!(&ended, Ended::Exited(status) if !status.success());
         if !failed || started.elapsed() >= Duration::from_secs(3) {
@@ -461,7 +482,8 @@ fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ende
         db.set_session(project, &talk.name, agent, &id)?;
     }
     let prompt = format!("README.md を読んでください。\n\n{}", talk.request());
-    run(new.replace(SESSION, &id), Some(&prompt))
+    let cmdline = new.replace(SESSION, &id);
+    run(command(&cmdline, Some(&prompt), dir, project)?)
 }
 
 #[cfg(test)]
@@ -474,40 +496,35 @@ mod tests {
             prompt: "依頼".to_string(),
             note: note.map(String::from),
             recreate: false,
+            back: false,
         }
     }
 
-    fn session(stale: bool) -> Session {
+    fn session() -> Session {
         Session {
             agent: "x".to_string(),
             id: "7".to_string(),
-            stale,
         }
     }
 
     #[test]
     fn sessions_with_an_id_continue_after_other_talks() {
         let cmds = ("x --id {session}", "x -r {session}");
-        let go = |s: &Session, t: &Talk| continuation(cmds, "x", s, Some("other"), t);
-        let quiet = go(&session(false), &talk(DISCUSS, None)).unwrap();
-        assert_eq!(quiet, ("x -r 7".to_string(), None));
-        let told = go(&session(true), &talk(DISCUSS, Some("追伸"))).unwrap().1;
-        assert_eq!(told.unwrap(), format!("{REREAD}\n\n追伸"));
-        let apply = go(&session(false), &talk(APPLY, None)).unwrap().1.unwrap();
-        assert!(apply.contains("依頼"));
-        assert!(continuation(cmds, "y", &session(false), None, &talk(DISCUSS, None)).is_none());
+        let go = |t: &Talk| continuation(cmds, "x", &session(), Some("other"), t).unwrap();
+        assert_eq!(go(&talk(DISCUSS, None)), ("x -r 7".to_string(), None));
+        assert_eq!(go(&talk(DISCUSS, Some("追伸"))).1.unwrap(), "追伸");
+        assert!(go(&talk(APPLY, None)).1.unwrap().contains("依頼"));
+        assert!(continuation(cmds, "y", &session(), None, &talk(DISCUSS, None)).is_none());
     }
 
     #[test]
     fn sessions_without_an_id_continue_only_the_last_talk() {
-        let go = |stale, last, t: &Talk| {
-            continuation(("x", "x -c"), "x", &session(stale), Some(last), t).is_some()
-        };
-        assert!(go(false, DISCUSS, &talk(DISCUSS, None)));
-        assert!(!go(false, APPLY, &talk(DISCUSS, None)));
-        assert!(!go(true, DISCUSS, &talk(DISCUSS, None)));
-        assert!(!go(false, DISCUSS, &talk(DISCUSS, Some("追伸"))));
-        assert!(!go(false, APPLY, &talk(APPLY, None)));
+        let go =
+            |last, t: &Talk| continuation(("x", "x -c"), "x", &session(), Some(last), t).is_some();
+        assert!(go(DISCUSS, &talk(DISCUSS, None)));
+        assert!(!go(APPLY, &talk(DISCUSS, None)));
+        assert!(!go(DISCUSS, &talk(DISCUSS, Some("追伸"))));
+        assert!(!go(APPLY, &talk(APPLY, None)));
     }
 
     #[test]

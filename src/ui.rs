@@ -142,18 +142,15 @@ pub fn select_many() -> Option<Vec<String>> {
         warn("No projects");
         return None;
     }
-    let picked = picker::pick_many(&to_items(&projects), None, &[], true)?;
+    let picked = picker::pick_many(&to_items(&projects), None, true)?;
     let names: Vec<String> = picked.into_iter().map(|i| projects[i].clone()).collect();
     guide(&names.join(", "));
     Some(names)
 }
 
-/// lookup を複数選択させる。今の値はチェックした状態で出し、候補になくても残せる。
-/// 選べるものがなければ空で返す。None はキャンセル。
-pub fn select_lookup(roots: &[String], current: &[String]) -> Option<Vec<String>> {
-    let mut choices = current.to_vec();
-    let candidates = project::lookup_candidates(roots);
-    choices.extend(candidates.into_iter().filter(|c| !current.contains(c)));
+/// lookup を複数選択させる。選べるものがなければ空で返す。None はキャンセル。
+pub fn select_lookup(roots: &[String]) -> Option<Vec<String>> {
+    let choices = project::lookup_candidates(roots);
     if choices.is_empty() {
         return Some(vec![]);
     }
@@ -161,8 +158,7 @@ pub fn select_lookup(roots: &[String], current: &[String]) -> Option<Vec<String>
         .iter()
         .map(|c| picker::Item::new(c, "", ""))
         .collect();
-    let checked: Vec<usize> = (0..current.len()).collect();
-    let picked = picker::pick_many(&items, Some("lookup"), &checked, false)?;
+    let picked = picker::pick_many(&items, Some("lookup"), false)?;
     let dirs: Vec<String> = picked.into_iter().map(|i| choices[i].clone()).collect();
     answered(
         "lookup",
@@ -223,19 +219,20 @@ pub enum Next {
     Action(db::Action),
     /// 前の相談を忘れて、新しい相談を始める
     Recreate,
-    Renew,
 }
 
 /// プロジェクトを開いたときと、ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
-/// 相談、見直し、action、終了の順に並べる。
+/// 相談、`:` の付く action、そのほかの3つに分けて並べる。
 pub fn select_next(actions: Vec<db::Action>) -> Option<Next> {
     let row = |a: db::Action| {
         let item = picker::Item::new(&action::label(&a.name), "", &a.description);
         (item, Some(Next::Action(a)))
     };
+    let fixed = |name, about, next| (picker::Item::new(name, "", about), next);
     let (discuss, others): (Vec<_>, Vec<_>) =
         actions.into_iter().partition(|a| a.name == action::DISCUSS);
-    let fixed = |name, about, next| (picker::Item::new(name, "", about), next);
+    let (apply, others): (Vec<_>, Vec<_>) =
+        others.into_iter().partition(|a| a.name == action::APPLY);
 
     let mut rows: Vec<_> = discuss.into_iter().map(row).collect();
     rows.push(fixed(
@@ -243,13 +240,14 @@ pub fn select_next(actions: Vec<db::Action>) -> Option<Next> {
         "新しく相談する",
         Some(Next::Recreate),
     ));
-    let renew = rows.len();
-    rows.push(fixed("renew", "対象と指示を見直す", Some(Next::Renew)));
+    let second = rows.len();
     rows.extend(others.into_iter().map(row));
+    let third = rows.len();
     rows.push(fixed("exit", "", None));
+    rows.extend(apply.into_iter().map(row));
 
     let (items, mut nexts): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-    nexts.swap_remove(picker::pick_one(&items, 0, &[renew])?)
+    nexts.swap_remove(picker::pick_one(&items, 0, &[second, third])?)
 }
 
 /// 設定の一覧から、変えるものを選ばせる。

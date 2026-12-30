@@ -103,7 +103,7 @@ fn cmd_new() -> Res {
     let Some(name) = ui::ask_name() else {
         return Ok(0);
     };
-    let Some(dirs) = ui::select_lookup(&cfg.lookup_roots(), &[]) else {
+    let Some(dirs) = ui::select_lookup(&cfg.lookup_roots()) else {
         return Ok(0);
     };
     let dir = project::create(&name, &dirs)?;
@@ -141,7 +141,7 @@ fn resume_project(name: &str) -> Res {
     let cfg = config::Config::load()?;
     ui::gap();
     // ブラウザを開くと入力先が移るので、選び終えてから開く
-    let Some(talk) = launch::choose(&cfg, &dir, name)? else {
+    let Some(talk) = launch::choose()? else {
         return Ok(0);
     };
     launch::prepare(&cfg, &dir, name);

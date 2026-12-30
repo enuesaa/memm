@@ -95,6 +95,19 @@ if (stop) {
     () => fetch(`/api/stop?${stop.dataset.talk}`, { method: 'POST' }));
 }
 
+// 会話はそのままで、裏で実行する。終わると状態が変わり、再読み込みされる
+for (const button of bar.querySelectorAll('.run')) {
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      await fetch(`/api/run?${button.dataset.action}`, { method: 'POST' });
+      location.reload();
+    } catch (e) {
+      gone();
+    }
+  });
+}
+
 const exit = document.querySelector('.exit');
 confirmTwice(exit, { idle: 'exit', hover: 'exit', busy: 'exiting…' },
   () => fetch(`/api/exit?${exit.dataset.pid}`, { method: 'POST' }));

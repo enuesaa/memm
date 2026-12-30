@@ -187,14 +187,10 @@ pub fn body_line(name: &str) -> Option<String> {
     frontmatter::first_body_line(&read_readme(name).ok()?)
 }
 
-/// README の (frontmatter, 本文)。`---` の行は含まない。
-pub fn readme_parts(name: &str) -> Result<(String, String), String> {
+/// README の frontmatter。`---` の行は含まない。
+pub fn frontmatter(name: &str) -> Result<String, String> {
     let text = read_readme(name)?;
-    let (frontmatter, body) = frontmatter::split(&text);
-    Ok((
-        frontmatter.unwrap_or_default().to_string(),
-        body.to_string(),
-    ))
+    Ok(frontmatter::split(&text).0.unwrap_or_default().to_string())
 }
 
 /// 聞き取りが済んでいれば、README の内容を返す。
@@ -206,20 +202,6 @@ pub fn heard(name: &str) -> Option<String> {
 pub fn append_body(name: &str, text: &str) -> Result<(), String> {
     let current = read_readme(name)?;
     update_readme(name, &current, &frontmatter::append_body(&current, text))
-}
-
-/// 見に行くディレクトリ。
-pub fn lookup(name: &str) -> Result<Vec<String>, String> {
-    let meta = frontmatter::parse(&read_readme(name)?)
-        .map_err(|e| format!("cannot parse frontmatter of {name}/README.md: {e}"))?;
-    let dirs = meta.dirs.unwrap_or_default();
-    Ok(dirs.into_iter().map(|d| d.path).collect())
-}
-
-/// lookup を置き換える。
-pub fn set_lookup(name: &str, dirs: &[String]) -> Result<(), String> {
-    let current = read_readme(name)?;
-    update_readme(name, &current, &frontmatter::set_lookup(&current, dirs)?)
 }
 
 /// frontmatter の管理キーを最新にする。

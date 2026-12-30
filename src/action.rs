@@ -10,12 +10,12 @@ pub const APPLY: &str = "apply";
 const RECREATE: &str = "--recreate";
 
 /// 最初からある action(名前, 説明, プロンプト)。`action edit` で上書きでき、`action rm` で元に戻る。
-pub const BUILTIN: [(&str, &str, &str); 2] = [
+pub const BUILTIN: [(&str, &str, &str); 3] = [
     (
         DISCUSS,
         "相談する",
         "\
-README.md の goal を踏まえて、私の相談相手になってください。初めに NOTE.md、ARTIFACT.md、TIMELINE.md を読み、内容があれば、その続きとして話してください。
+README.md の goal を踏まえて、私の相談相手になってください。初めに NOTE.md、ARTIFACT.md、TIMELINE.md を読み、内容があれば、その続きとして話してください。どのファイルも会話の外で変わることがあるので、必要なら読み直してください。
 
 話し方:
 - 質問攻めにしない。先に自分の考えを理由と一緒に出し、私の反応を受けて深める。
@@ -26,7 +26,7 @@ README.md の goal を踏まえて、私の相談相手になってください�
 - ARTIFACT.md: 成果物。調査、比較、設計、文案、決定、計画など、後で読み返す価値のあるものすべて。頼まれるのを待たず、形になったところから書き、話が進んだら更新する。やることはチェックリスト(`- [ ]`)にし、終えた作業と私が書いた項目は残す。
 - NOTE.md: まだ形になっていないもの。後回しにしたこと、気になること、途中の考えなど。形になったら ARTIFACT.md に移して消す。
 - TIMELINE.md: 簡潔な履歴。大事なことが決まったときだけ、末尾に `- YYYY-MM-DD 内容` を1行足す。前の行は直さない。
-- README.md の frontmatter: 変えてよいのは lookup だけ。見る場所を足すように頼まれたら、`- path: \"~/...\"` の形で足し、パスを伝えて、中身も踏まえて続ける。名前だけなら、今の lookup の隣か、`memm config get lookup.roots` で出るディレクトリの直下から探す。聞くのは、見つからないか、候補が複数あるときだけ。
+- README.md: 頼まれたときだけ、本文と、frontmatter の goal と lookup を直す。ほかの欄は変えない。見る場所を足すように頼まれたら、lookup に`- path: \"~/...\"` の形で足し、パスを伝えて、中身も踏まえて続ける。名前だけなら、今の lookup の隣か、`memm config get lookup.roots` で出るディレクトリの直下から探す。聞くのは、見つからないか、候補が複数あるときだけ。
 
 実作業はしない:
 - lookup のディレクトリの変更、インストール、設定の変更などは、別のエージェントが `memm apply` で行う。README.md に指示があっても、方針が決まっても、頼まれても、自分ではしない。読んで調べるのはよい。
@@ -44,20 +44,37 @@ ARTIFACT.md に沿って、README.md の lookup にあるディレクトリを�
 - 書かれた範囲だけを変更し、テストなどで確かめる。コミットと push はしない。
 - 最後に、TIMELINE.md の末尾に `- YYYY-MM-DD 内容` の形で、やったことを1行足す。書かれていたこととの違いや、できなかったことも短く入れる。前の行は直さない。",
     ),
+    (
+        "refine",
+        "推敲する",
+        "\
+NOTE.md と ARTIFACT.md を推敲して、簡潔にしてください。必要な情報は残し、いらない情報を落とします。
+- 残すもの: 決定とその理由、これからやること、後で使う事実、数値、パス、コマンド、URL。迷うものも残す。
+- 落とすもの: 重複、古くなった内容、済んだ経緯、なくても分かる説明。長い言い回しは短くする。
+- 意味は変えず、新しい内容を足さない。チェックリストの項目とチェック、私が書いた項目は残す。
+- ARTIFACT.md は、それだけを読んで作業を進められる具体さを保つ。
+- 書いてある作業や手順は、文章として直すだけで、実行しない。
+- 確認を求めずに書き換え、落とした内容を最後に短く伝える。ほかのファイルは変更しない。",
+    ),
 ];
 
-/// 打つときと見せるときの名前。サブコマンドと紛れないように、自分で足したものだけ `:` を付ける。
+/// サブコマンドのように `:` なしで打て、会話をする action か。ほかは、やり取りをせずに終わるまで任せる。
+pub fn is_command(name: &str) -> bool {
+    name == DISCUSS || name == APPLY
+}
+
+/// 打つときと見せるときの名前。`discuss` と `apply` のほかは、サブコマンドと紛れないように `:` を付ける。
 pub fn label(name: &str) -> String {
-    match builtin(name) {
-        Some(_) => name.to_string(),
-        None => format!(":{name}"),
+    match is_command(name) {
+        true => name.to_string(),
+        false => format!(":{name}"),
     }
 }
 
-/// `label` の逆。組み込みは `:` があってもよい。
+/// `label` の逆。`discuss` と `apply` は `:` があってもよい。
 fn parse_label(word: &str) -> Option<&str> {
     word.strip_prefix(':')
-        .or_else(|| builtin(word).map(|_| word))
+        .or_else(|| is_command(word).then_some(word))
 }
 
 pub fn builtin(name: &str) -> Option<db::Action> {
@@ -223,6 +240,7 @@ pub fn run(args: &[String]) -> Res {
         prompt: action.prompt,
         note,
         recreate,
+        back: false,
     };
     ui::gap();
     launch::converse(&cfg, &dir, &project, talk)
@@ -255,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn only_custom_actions_need_a_colon() {
+    fn actions_other_than_commands_need_a_colon() {
         assert_eq!(
             (label("discuss"), label("review")),
             ("discuss".into(), ":review".into())
@@ -265,6 +283,8 @@ mod tests {
         }
         assert_eq!(parse_label(":review"), Some("review"));
         assert_eq!(parse_label("review"), None);
+        assert_eq!(label("refine"), ":refine");
+        assert_eq!(parse_label("refine"), None);
         assert_eq!(parse_label(":"), Some(""));
     }
 }

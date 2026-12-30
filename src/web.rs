@@ -1,4 +1,5 @@
-//! プロジェクトの Markdown を読むためのビューアー。できる操作は、エージェントの終了と、memm の終了だけ。ファイルには書き込まない。
+//! プロジェクトの Markdown を読むためのビューアー。できる操作は、エージェントの終了、memm の終了と、
+//! 登録済みの action のうち、やり取りをしないものの実行だけ。ファイルには書き込まない。
 //!
 //! 安全面:
 //! - 127.0.0.1 だけで待ち受ける(同じネットワークの他人から読まれない)
@@ -7,7 +8,7 @@
 //! - 返すのはプロジェクト直下の .md だけ。ファイル名を URL で受け取らないので、外のファイルは指定できない
 //! - Markdown 内の生の HTML は文字として表示し、CSP でスクリプトと外部の読み込みを止める
 
-use crate::launch::{self, Current};
+use crate::launch::{self, Current, Job};
 use crate::{action, frontmatter, term};
 use pulldown_cmark::{Event, Options, Parser};
 use std::path::{Path, PathBuf};
@@ -61,6 +62,10 @@ struct Site {
     current: fn(&str) -> Option<Current>,
     /// 番号の会話を終わらせる(launch::request_stop)
     stop: fn(u32) -> bool,
+    /// 会話と並べて実行できる action(launch::list_jobs)
+    jobs: fn() -> Vec<Job>,
+    /// action を裏で実行する(launch::start_job)
+    run: fn(&Path, &str, &str) -> bool,
     /// この memm の番号。前に同じポートで開いた画面から、別の memm を終わらせないために確かめる
     pid: u32,
     /// memm を終わらせる(term::request_exit)
@@ -87,6 +92,8 @@ pub fn serve(dir: &Path, project: &str, port: u16) -> Result<(), String> {
                     port: p,
                     current: launch::current_talk,
                     stop: launch::request_stop,
+                    jobs: launch::list_jobs,
+                    run: launch::start_job,
                     pid: std::process::id(),
                     exit: term::request_exit,
                 };
@@ -167,7 +174,7 @@ impl Site {
                 Some((_, kind, body)) => Reply::ok(kind, body.to_string()),
                 None => Reply::error(404, "not found"),
             },
-            (Method::Post, "/api/stop" | "/api/exit")
+            (Method::Post, "/api/stop" | "/api/exit" | "/api/run")
                 if rq.origin != Some(format!("http://{host}").as_str()) =>
             {
                 Reply::error(403, "forbidden")
@@ -178,6 +185,13 @@ impl Site {
                 match id.is_some_and(self.stop) {
                     true => Reply::ok(TEXT, String::new()),
                     false => Reply::error(409, "not running"),
+                }
+            }
+            (Method::Post, "/api/run") => {
+                let name = rq.url.split_once('?').map_or("", |(_, name)| name);
+                match (self.run)(&self.dir, &self.project, name) {
+                    true => Reply::ok(TEXT, String::new()),
+                    false => Reply::error(409, "cannot run"),
                 }
             }
             (Method::Post, "/api/exit") => {
@@ -221,13 +235,18 @@ fn md_files(dir: &Path) -> Vec<(String, u128)> {
 }
 
 impl Site {
-    /// 1行目は進行中の会話、続けてファイルの一覧と更新時刻。ブラウザは、前と違うかどうかだけを見る。
+    /// 1行目は進行中の会話と、裏で実行している action、続けてファイルの一覧と更新時刻。ブラウザは、前と違うかどうかだけを見る。
     fn state(&self, files: &[(String, u128)]) -> String {
         let talk = (self.current)(&self.project)
             .map(|c| format!("{} {} {}", c.id, c.action, c.stopping))
             .unwrap_or_default();
+        let jobs: String = (self.jobs)()
+            .iter()
+            .filter(|j| j.running || j.error.is_some())
+            .map(|j| format!(" {}:{}", j.name, j.running))
+            .collect();
         let files: String = files.iter().map(|(n, t)| format!("{n} {t}\n")).collect();
-        format!("{talk}\n{files}")
+        format!("{talk}{jobs}\n{files}")
     }
 
     /// README を上に、TIMELINE を隅のボタンに、残りのファイルをタブにして、1ページにまとめる。
@@ -273,7 +292,7 @@ impl Site {
             .collect();
         let title = html_escape(&self.project);
         let current = (self.current)(&self.project);
-        let status = status_bar(current.as_ref());
+        let status = status_bar(current.as_ref(), &(self.jobs)());
         format!(
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>{head}</head>\
@@ -283,8 +302,8 @@ impl Site {
     }
 }
 
-/// 画面の上端に出す帯。進行中の会話を見せ、押して終了できる。会話がなければ空にして、CSS で隠す。
-fn status_bar(current: Option<&Current>) -> String {
+/// 画面の上端に出す帯。進行中の会話を見せ、押して終了できる。やり取りをしない action は、並べて実行できる。会話がなければ空にして、CSS で隠す。
+fn status_bar(current: Option<&Current>, jobs: &[Job]) -> String {
     let Some(c) = current else {
         return "<div id=\"status\"></div>".to_string();
     };
@@ -293,8 +312,21 @@ fn status_bar(current: Option<&Current>) -> String {
         false => ("", "running"),
     };
     let action = html_escape(&action::label(&c.action));
+    let jobs: String = jobs
+        .iter()
+        .map(|j| {
+            let label = html_escape(&action::label(&j.name));
+            let name = html_escape(&j.name);
+            let (attrs, more) = match (&j.error, j.running) {
+                (_, true) => (" disabled".to_string(), "…"),
+                (Some(e), _) => (format!(" title=\"{}\"", html_escape(e)), " ✗"),
+                _ => (String::new(), ""),
+            };
+            format!("<button class=\"run\" data-action=\"{name}\"{attrs}>{label}{more}</button>")
+        })
+        .collect();
     format!(
-        "<div id=\"status\" class=\"live\"><p>{action}</p>\
+        "<div id=\"status\" class=\"live\"><p>{action}</p>{jobs}\
          <button class=\"stop\" data-talk=\"{}\" title=\"終了して、ターミナルで次を選ぶ\"{disabled}>{label}</button></div>",
         c.id
     )
@@ -387,6 +419,14 @@ mod tests {
         }
     }
 
+    fn job(running: bool, error: Option<&str>) -> Job {
+        Job {
+            name: "refine".to_string(),
+            running,
+            error: error.map(String::from),
+        }
+    }
+
     fn site(dir: &Path) -> Site {
         Site {
             dir: dir.to_path_buf(),
@@ -394,6 +434,8 @@ mod tests {
             port: PORT,
             current: |_| Some(talk("review")),
             stop: |id| id == 7,
+            jobs: || vec![job(false, None)],
+            run: |_, _, name| name == "refine",
             pid: 9,
             exit: || {},
         }
@@ -481,16 +523,34 @@ mod tests {
     }
 
     #[test]
+    fn quick_actions_run_beside_the_talk() {
+        let d = project_dir("run");
+        let own = Some("http://localhost:3000");
+        let button = "data-action=\"refine\"";
+        assert!(
+            get(&d, "/")
+                .body
+                .contains(&format!("{button}>:refine</button>"))
+        );
+        assert_eq!(post(&d, "/api/run?refine", own), 200);
+        assert_eq!(post(&d, "/api/run?discuss", own), 409);
+        assert_eq!(post(&d, "/api/run?refine", None), 403);
+        let bar = |j| status_bar(Some(&talk("discuss")), &[j]);
+        assert!(bar(job(true, None)).contains(&format!("{button} disabled>:refine…<")));
+        assert!(bar(job(false, Some("<e>"))).contains(&format!("{button} title=\"&lt;e&gt;\">")));
+    }
+
+    #[test]
     fn only_the_current_talk_can_be_stopped() {
-        assert!(!status_bar(None).contains("<button"));
-        let running = status_bar(Some(&talk("<x>")));
+        assert!(!status_bar(None, &[]).contains("<button"));
+        let running = status_bar(Some(&talk("<x>")), &[]);
         assert!(running.contains("<p>:&lt;x&gt;</p>"));
         assert!(running.contains("data-talk=\"7\"") && running.contains(">running</button>"));
         let stopping = Current {
             stopping: true,
             ..talk("review")
         };
-        assert!(status_bar(Some(&stopping)).contains(" disabled>stopping…</button>"));
+        assert!(status_bar(Some(&stopping), &[]).contains(" disabled>stopping…</button>"));
 
         let d = project_dir("stop");
         let own = Some("http://localhost:3000");
