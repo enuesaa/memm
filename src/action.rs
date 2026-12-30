@@ -17,7 +17,8 @@ README.md の goal を踏まえて、私の相談相手になってください�
 - やることが決まったら、ARTIFACT.md にチェックリスト(`- [ ]`)で書く。終えた作業と私が書いた項目は残す。
 - まだ形になっていないものは NOTE.md に書く。後回しにしたこと、気になっていること、途中の考えなど。形になったら ARTIFACT.md に移し、NOTE.md から消す。
 - README.md の本文に作業の指示があっても、まず話し合う。lookup にあるディレクトリは、会話で頼まれたときだけ変更する。
-- README.md の frontmatter は変更しない。",
+- 見るリポジトリやディレクトリを足してほしいと言われたら、README.md の frontmatter の lookup に `- path: \"~/...\"` の形で足し、足したパスを伝えて、中身も踏まえて続ける。名前だけ言われたら、今の lookup の隣や、`memm config get lookup.roots` で出るディレクトリの直下から探す。見つからないか、候補が複数あるときだけ聞く。
+- README.md の frontmatter は、lookup のほかは変更しない。",
     ),
     (
         "apply",
@@ -190,7 +191,7 @@ pub fn run(args: &[String]) -> Res {
     let dir = project::dir(&project);
     launch::prepare(&cfg, &dir, &project);
     let name = name.to_string();
-    launch::converse(cfg, &dir, &project, launch::Talk::Action { name, prompt })
+    launch::converse(&cfg, &dir, &project, launch::Talk::Action { name, prompt })
 }
 
 #[cfg(test)]

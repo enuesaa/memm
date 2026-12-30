@@ -1,7 +1,7 @@
 //! 一覧から選ばせる。1つ選ぶ、複数選ぶ、の両方をここで扱う。
 
 use crate::term::{self, Prompt, pad, plain, truncate_width};
-use crate::theme::{self, ACCENT, DIM, SUB, TEXT};
+use crate::theme::{self, ACCENT, DIM, SUB, TEXT, WARN};
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -44,7 +44,7 @@ enum Mode {
         with_create: bool,
     },
     /// `enter_takes_cursor` なら、何も選ばずに Enter を押したときにカーソルの1つを選ぶ。
-    /// false なら空で確定する
+    /// false なら、もう一度 Enter を押したときに空で確定する
     Many {
         enter_takes_cursor: bool,
     },
@@ -104,6 +104,8 @@ struct State<'a> {
     /// 項目の表示を始める位置
     offset: usize,
     checked: BTreeSet<usize>,
+    /// 何も選ばずに Enter を押した。選んだつもりの押し間違いかもしれないので、もう一度押すまで進まない
+    asked: bool,
     /// 上に空行を入れる項目の番号
     gaps: Vec<usize>,
 }
@@ -134,6 +136,7 @@ impl<'a> State<'a> {
             cursor: 0,
             offset: 0,
             checked: BTreeSet::new(),
+            asked: false,
             gaps: vec![],
         }
     }
@@ -261,7 +264,19 @@ impl<'a> State<'a> {
     }
 
     /// 隠れている件数と選んだ件数。create new の上の空行を兼ねる。
-    fn status(&self, n_filtered: usize, hidden: usize) -> Line<'static> {
+    fn status(&self, n_filtered: usize, hidden: usize, width: usize) -> Line<'static> {
+        if self.asked {
+            let state = truncate_width("  none selected · space to select · ", width);
+            // 幅が残っていなければ、省略の印も出さない
+            let ask = match width.saturating_sub(state.width()) {
+                0 => String::new(),
+                room => truncate_width("enter again to skip", room),
+            };
+            return Line::from(vec![
+                Span::styled(state, theme::fg(DIM)),
+                Span::styled(ask, theme::fg(WARN)),
+            ]);
+        }
         let mut parts = Vec::new();
         if n_filtered == 0 && !self.query.is_empty() {
             parts.push("no match".to_string());
@@ -285,6 +300,7 @@ impl Prompt for State<'_> {
 
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> Option<Option<Picked>> {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let asked = std::mem::take(&mut self.asked);
         match code {
             KeyCode::Char('c') | KeyCode::Char('d') if ctrl => return Some(None),
             KeyCode::Char('p') if ctrl => self.move_by(-1),
@@ -298,7 +314,14 @@ impl Prompt for State<'_> {
                     self.checked.insert(i);
                 }
             }
-            KeyCode::Enter => return self.decide().map(Some),
+            KeyCode::Enter => {
+                let picked = self.decide();
+                if picked == Some(Picked::Many(vec![])) && !asked {
+                    self.asked = true;
+                    return None;
+                }
+                return picked.map(Some);
+            }
             KeyCode::Esc => {
                 if self.query.is_empty() {
                     return Some(None);
@@ -317,12 +340,14 @@ impl Prompt for State<'_> {
     }
 
     fn on_paste(&mut self, text: &str) {
+        self.asked = false;
         self.filter(text.trim_end());
     }
 
     fn lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let indent = self.label.as_deref().map_or(0, term::label_indent);
-        let cols = self.columns((width as usize).saturating_sub(indent));
+        let width = (width as usize).saturating_sub(indent);
+        let cols = self.columns(width);
         let filtered = self.filtered();
         // 一覧を開いたまま端末を低くされても、カーソルの行を見せる
         let others = 1
@@ -349,7 +374,8 @@ impl Prompt for State<'_> {
                 out.insert(pos, Line::default());
             }
         }
-        out.push(self.status(filtered.len(), filtered.len().saturating_sub(offset + page)));
+        let hidden = filtered.len().saturating_sub(offset + page);
+        out.push(self.status(filtered.len(), hidden, width));
         if self.with_create() {
             out.push(Line::from(vec![
                 cursor_mark(self.cursor == filtered.len()),
@@ -417,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_enter_without_checks_can_confirm_empty() {
+    fn multi_enter_without_checks_needs_a_second_enter() {
         let it = items();
         let mut st = State::new(
             &it,
@@ -426,10 +452,32 @@ mod tests {
             },
             10,
         );
+        let asks = |st: &State| draw(st, 80)[3].to_string().contains("enter again");
+        assert_eq!(key(&mut st, KeyCode::Enter), None);
+        assert!(asks(&st));
+        for width in [30, 36, 37, 45] {
+            assert!(draw(&st, width).iter().all(|l| l.width() <= width as usize));
+        }
+        let warned: Vec<String> = draw(&st, 80)[3]
+            .spans
+            .iter()
+            .filter(|s| s.style == theme::fg(WARN))
+            .map(|s| s.content.to_string())
+            .collect();
+        assert_eq!(warned, ["enter again to skip"]);
+        // ほかのキーを押したら、初めからやり直す
         key(&mut st, KeyCode::Down);
+        assert!(!asks(&st));
+        assert_eq!(key(&mut st, KeyCode::Enter), None);
         assert_eq!(
             key(&mut st, KeyCode::Enter),
             Some(Some(Picked::Many(vec![])))
+        );
+        // 選んであれば、1回で進む
+        key(&mut st, KeyCode::Char(' '));
+        assert_eq!(
+            key(&mut st, KeyCode::Enter),
+            Some(Some(Picked::Many(vec![1])))
         );
     }
 

@@ -232,7 +232,6 @@ pub enum Next {
     Action(db::Action),
     Resume,
     New,
-    Config,
 }
 
 /// プロジェクトを開いたときと、ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
@@ -247,12 +246,9 @@ pub fn select_next(mut actions: Vec<db::Action>) -> Option<Next> {
             .iter()
             .map(|a| picker::Item::new(&action::label(&a.name), "", &a.description)),
     );
-    let config = items.len();
-    items.push(picker::Item::new("config", "", "設定を変える"));
-    Some(match picker::pick_one(&items, 0, &[1, config])? {
+    Some(match picker::pick_one(&items, 0, &[1])? {
         0 => Next::Resume,
         1 => Next::New,
-        i if i == config => Next::Config,
         i => Next::Action(actions.swap_remove(i - first)),
     })
 }

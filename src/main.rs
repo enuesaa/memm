@@ -108,7 +108,7 @@ fn cmd_new() -> Res {
         project::append_body(&name, &first)?;
     }
     launch::open_editor(&cfg, &dir, &name);
-    launch::converse(cfg, &dir, &name, launch::discussion()?)
+    launch::converse(&cfg, &dir, &name, launch::discussion()?)
 }
 
 fn cmd_resume(name: Option<String>) -> Res {
@@ -129,7 +129,7 @@ fn resume_project(name: &str) -> Res {
     }
     term::require_terminal()?;
     let dir = project::dir(name);
-    let mut cfg = config::Config::load()?;
+    let cfg = config::Config::load()?;
     ui::step(&format!("opening {name}"));
     match project::lookup(name) {
         Ok(dirs) => dirs.iter().for_each(|d| ui::detail("lookup", d)),
@@ -137,11 +137,11 @@ fn resume_project(name: &str) -> Res {
     }
     ui::gap();
     // ブラウザを開くと入力先が移るので、選び終えてから開く
-    let Some(talk) = launch::choose(&mut cfg, &dir, name)? else {
+    let Some(talk) = launch::choose(&cfg, &dir, name)? else {
         return Ok(0);
     };
     launch::prepare(&cfg, &dir, name);
-    launch::converse(cfg, &dir, name, talk)
+    launch::converse(&cfg, &dir, name, talk)
 }
 
 fn cmd_prune() -> Res {

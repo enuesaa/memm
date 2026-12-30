@@ -1,4 +1,4 @@
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::db::{self, Db};
 use crate::{project, term, ui, web};
 use nix::sys::signal::{Signal, kill};
@@ -20,10 +20,11 @@ const LOOKUP_CHANGED: &str =
 
 const HEARING_PROMPT: &str = "\
 あなたは聞き取り係です。私が話す内容(音声入力)を、このディレクトリの README.md に書き取ってください。
-- 書くのは2か所だけ。話した内容を整えた文章を見出しの下に、何のためか(ゴール)を frontmatter の goal に、1行の \"...\" で書く。
+- 書くのは、次の2か所と、頼まれたときの lookup だけ。話した内容を整えた文章を見出しの下に、何のためか(ゴール)を frontmatter の goal に、1行の \"...\" で書く。
 - なるべく聞き返さない。goal は、話の流れから分かるならそれを書く。「知りたいだけ」のようなものでもよい。音声入力の誤認識は、文脈から直す。
 - 聞き返すのは、goal がまったく分からないときと、意味が通らず文脈からも直せないときだけ。1回にまとめて聞く。
 - 「このリポジトリ」のような言葉は、下の frontmatter の lookup を指す。そこから分かることは聞き返さない。
+- 見るリポジトリやディレクトリを足してほしいと言われたら、frontmatter の lookup に `- path: \"~/...\"` の形で足す。名前だけ言われたら、今の lookup の隣や、`memm config get lookup.roots` で出るディレクトリの直下から探す。見つからないか、候補が複数あるときは聞く。探すのは場所だけで、中身は読まない。
 - 解釈、提案、調査、作業はしない。README.md 以外のファイルは読まず、書かない。
 - 聞き返すことがなければ、すぐに書く。書くのは最後の1回だけ。書くと、この会話は自動で閉じる。";
 
@@ -271,16 +272,16 @@ fn record_talk(project: &str, action: &str) {
 
 /// 会話を始める。利用者が終了させたら、その終了コードを返す。
 /// ビューアーから止められたときは、次の会話を選ばせて続ける。
-pub fn converse(mut cfg: Config, dir: &Path, project: &str, first: Talk) -> Result<i32, String> {
+pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<i32, String> {
     let mut talk = first;
     loop {
-        if let Ended::Exited(status) = run_talk(&cfg, dir, project, &talk)? {
+        if let Ended::Exited(status) = run_talk(cfg, dir, project, &talk)? {
             return Ok(status.code().unwrap_or(1));
         }
         ui::gap();
         ui::step("stopped. what's next?");
         ui::gap();
-        talk = match choose(&mut cfg, dir, project)? {
+        talk = match choose(cfg, dir, project)? {
             Some(next) => next,
             None => return Ok(0),
         };
@@ -290,8 +291,8 @@ pub fn converse(mut cfg: Config, dir: &Path, project: &str, first: Talk) -> Resu
     }
 }
 
-/// 次の会話を選ばせる。lookup や設定を変えたら、一覧に戻る。None は終了。
-pub fn choose(cfg: &mut Config, dir: &Path, project: &str) -> Result<Option<Talk>, String> {
+/// 次の会話を選ばせる。lookup だけを変えたら、一覧に戻る。None は終了。
+pub fn choose(cfg: &Config, dir: &Path, project: &str) -> Result<Option<Talk>, String> {
     let mut note = None;
     loop {
         match ui::select_next(Db::open()?.list_actions()?) {
@@ -305,13 +306,6 @@ pub fn choose(cfg: &mut Config, dir: &Path, project: &str) -> Result<Option<Talk
                 Ok(Redo::LookupOnly) => note = Some(LOOKUP_CHANGED),
                 Ok(Redo::Canceled) => continue,
                 Ok(Redo::Unchanged) => {}
-                Err(e) => ui::warn(&e),
-            },
-            Some(ui::Next::Config) => match config::edit().and_then(|_| Config::load()) {
-                Ok(new) => {
-                    *cfg = new;
-                    continue;
-                }
                 Err(e) => ui::warn(&e),
             },
         }
