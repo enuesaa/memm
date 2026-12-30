@@ -200,6 +200,10 @@ pub fn select_next() -> Option<Next> {
     let third = rows.len();
     rows.push(fixed("exit", "", None));
     rows.extend(apply.into_iter().map(row));
+    // めったに選ばないもの
+    for (item, _) in &mut rows[third..] {
+        item.dim = true;
+    }
 
     let (items, mut nexts): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
     nexts.swap_remove(picker::pick_one(&items, 0, &[second, third])?)

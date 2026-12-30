@@ -2,6 +2,63 @@
 const tabs = [...document.querySelectorAll('nav a')];
 const docs = [...document.querySelectorAll('main > section')];
 
+const titleOf = (head) => {
+  const title = head.cloneNode(true);
+  for (const mark of title.querySelectorAll('.footnote-reference')) mark.remove();
+  return title.textContent.trim();
+};
+
+// `## 要点` で始まる文書は、要点だけを見せて、残りの `##` を畳む。開いたものは、再読み込みしても開いておく
+docs.forEach((doc, i) => {
+  const [first, ...rest] = doc.querySelectorAll(':scope > h2');
+  if (!first || titleOf(first) !== '要点') return;
+  const fold = (title, before, nodes) => {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    const key = `open ${tabs[i]?.hash} ${title}`;
+    before.before(details);
+    summary.append(nodes[0]);
+    details.append(summary, ...nodes.slice(1));
+    details.open = sessionStorage.getItem(key) !== null;
+    details.addEventListener('toggle', () => {
+      if (details.open) sessionStorage.setItem(key, '');
+      else sessionStorage.removeItem(key);
+      follow();
+    });
+  };
+  const notes = [...doc.querySelectorAll(':scope > .footnote-definition')];
+  if (notes.length > 0) {
+    const head = document.createElement('h2');
+    head.textContent = '脚注';
+    doc.append(head, ...notes);
+    rest.push(head);
+  }
+  for (const head of rest) {
+    const nodes = [head];
+    for (let n = head.nextSibling; n && n.localName !== 'h2'; n = n.nextSibling) nodes.push(n);
+    fold(titleOf(head), head, nodes);
+  }
+});
+
+// 見出しへ移る。畳まれていれば開く
+function reveal(head) {
+  const details = head.closest('details');
+  if (details) details.open = true;
+  head.scrollIntoView();
+}
+
+// 文書の中の見出しへのリンク。空白や記号の書き方の違いは無視する
+const plainTitle = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('main > section a[href^="#"]');
+  if (!a || a.closest('.footnote-reference') || tabs.some((t) => t.hash === a.hash)) return;
+  e.preventDefault();
+  const wanted = plainTitle(decodeURIComponent(a.getAttribute('href')));
+  const heads = [...a.closest('section').querySelectorAll('h2, h3, h4')];
+  const head = heads.find((h) => plainTitle(titleOf(h)) === wanted);
+  if (head) reveal(head);
+});
+
 // 開いている文書の見出しを、本文の左に並べる。URL の # はタブが使うので、リンクにはしない
 const toc = document.createElement('ul');
 toc.className = 'toc';
@@ -12,10 +69,8 @@ function outline(doc) {
   const heads = [...doc.querySelectorAll('h2, h3')];
   marks = heads.length < 2 ? [] : heads.map((head) => {
     const button = document.createElement('button');
-    const title = head.cloneNode(true);
-    for (const mark of title.querySelectorAll('.footnote-reference')) mark.remove();
-    button.textContent = title.textContent;
-    button.addEventListener('click', () => head.scrollIntoView());
+    button.textContent = titleOf(head);
+    button.addEventListener('click', () => reveal(head));
     const item = document.createElement('li');
     item.className = head.localName;
     item.append(button);
@@ -27,7 +82,7 @@ function outline(doc) {
 
 // 画面の上の方にある見出しを、読んでいる所とみなす
 function follow() {
-  const now = marks.findLast(({ head }) => head.getBoundingClientRect().top < 120);
+  const now = marks.findLast(({ head }) => head.checkVisibility() && head.getBoundingClientRect().top < 120);
   for (const mark of marks) {
     if (mark === now) mark.button.setAttribute('aria-current', 'true');
     else mark.button.removeAttribute('aria-current');

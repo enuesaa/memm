@@ -16,10 +16,7 @@ use clap::{Parser, Subcommand};
 use std::process::exit;
 
 #[derive(Parser)]
-#[command(
-    about = "Project workspace manager for coding agents",
-    disable_help_subcommand = true
-)]
+#[command(about = "Workspaces for coding agents", disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -27,16 +24,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create a new project and start the agent
+    /// Create a project
     #[command(visible_alias = "n")]
     New,
-    /// Open a project and choose what to do next
+    /// Open a project
     #[command(visible_alias = "r")]
     Resume { name: Option<String> },
-    /// Remove projects (pick from the list)
+    /// Remove projects
     #[command(visible_alias = "p")]
     Prune,
-    /// Open the settings screen, or use a subcommand
+    /// Edit settings
     Config {
         #[command(subcommand)]
         command: Option<config::ConfigCmd>,

@@ -18,6 +18,8 @@ pub struct Item {
     pub name: String,
     pub time: String,
     pub body: String,
+    /// 目立たせずに、灰色で出す
+    pub dim: bool,
 }
 
 impl Item {
@@ -26,6 +28,7 @@ impl Item {
             name: plain(name),
             time: plain(time),
             body: plain(body),
+            dim: false,
         }
     }
 }
@@ -233,6 +236,7 @@ impl<'a> State<'a> {
         let style = |normal: Style| match (selected, checked) {
             (true, _) => theme::bold(ACCENT),
             (false, true) => theme::fg(ACCENT),
+            (false, false) if item.dim => theme::fg(DIM),
             (false, false) => normal,
         };
 
@@ -517,6 +521,7 @@ mod tests {
             name: n.to_string(),
             time: String::new(),
             body: String::new(),
+            dim: false,
         })
         .collect();
         let mut st = State::new(&it, MANY, 10);
@@ -547,6 +552,7 @@ mod tests {
             name: n.to_string(),
             time: t.to_string(),
             body: b.to_string(),
+            dim: false,
         })
         .collect();
         let st = State::new(&it, ONE, 10);
@@ -617,6 +623,7 @@ mod tests {
                 name: n.to_string(),
                 time: "1m ago".into(),
                 body: format!("{n} の本文"),
+                dim: false,
             })
             .collect()
     }
@@ -784,5 +791,22 @@ mod tests {
         assert_eq!(draw(&st, 60)[0].spans[1].style, theme::bold(ACCENT));
         key(&mut st, KeyCode::Char('a'));
         assert_eq!(draw(&st, 60).len(), st.height());
+    }
+
+    #[test]
+    fn dim_items_are_gray_until_selected() {
+        let mut it = vec![Item::new("a", "", "x"), Item::new("exit", "", "y")];
+        it[1].dim = true;
+        let mut st = State::new(&it, Mode::One { with_create: false }, 2);
+        let styles = |st: &State| {
+            draw(st, 60)[1].spans[1..]
+                .iter()
+                .map(|s| s.style)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(styles(&st)[0], theme::fg(DIM));
+        assert_eq!(*styles(&st).last().unwrap(), theme::fg(DIM));
+        key(&mut st, KeyCode::Down);
+        assert_eq!(styles(&st)[0], theme::bold(ACCENT));
     }
 }

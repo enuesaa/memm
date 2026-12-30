@@ -152,13 +152,13 @@ impl Config {
 
 #[derive(Subcommand)]
 pub enum ConfigCmd {
-    /// List all settings
+    /// List settings
     Ls,
     /// Show a setting
     Get { key: String },
     /// Change a setting
     Set { key: String, value: String },
-    /// Reset a setting to its default
+    /// Reset a setting
     Unset { key: String },
 }
 

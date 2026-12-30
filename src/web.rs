@@ -306,10 +306,15 @@ impl Site {
 }
 
 /// 画面の上端に出す操作。いつも同じ順に並べ、動いているものだけ、その場で赤くする。
-/// 赤いものは押して終了でき、ほかは `discuss` の間だけ押せる。
+/// 赤いものは押して終了でき、ほかは `discuss` の間だけ押せる。会話がない間も、押せないまま残す。
 fn status_bar(current: Option<&Current>, jobs: &[Job]) -> String {
+    let idle = format!(
+        "<span><button class=\"run\" disabled>{}</button></span>",
+        action::DISCUSS
+    );
     let Some(c) = current else {
-        return String::new();
+        let jobs = jobs.iter().map(|j| job_buttons(None, j));
+        return idle + &jobs.collect::<String>();
     };
     let live = |name: &str| {
         let disabled = if c.stopping { " disabled" } else { "" };
@@ -321,14 +326,11 @@ fn status_bar(current: Option<&Current>, jobs: &[Job]) -> String {
     };
     let discuss = match c.action == action::DISCUSS {
         true => live(action::DISCUSS),
-        false => format!(
-            "<span><button class=\"run\" disabled>{}</button></span>",
-            action::DISCUSS
-        ),
+        false => idle,
     };
     let jobs_html = jobs.iter().map(|j| match j.name == c.action {
         true => live(&j.name),
-        false => job_buttons(c, j),
+        false => job_buttons(Some(c), j),
     });
     // ふだん並べないもの(apply など)は、ほかを動かさないように左に足す
     let listed = c.action == action::DISCUSS || jobs.iter().any(|j| j.name == c.action);
@@ -341,16 +343,14 @@ fn status_bar(current: Option<&Current>, jobs: &[Job]) -> String {
 }
 
 /// 実行するボタンと、前の返事を開くボタン。
-fn job_buttons(c: &Current, j: &Job) -> String {
+fn job_buttons(current: Option<&Current>, j: &Job) -> String {
     let label = html_escape(&action::label(&j.name));
     let name = html_escape(&j.name);
-    let disabled = match c.stopping || c.action != action::DISCUSS {
-        true => " disabled",
-        false => "",
-    };
+    let ready = current.filter(|c| !c.stopping && c.action == action::DISCUSS);
+    let disabled = if ready.is_some() { "" } else { " disabled" };
+    let id = ready.map(|c| c.id).unwrap_or_default();
     let run = format!(
-        "<button class=\"run\" data-talk=\"{}\" data-action=\"{name}\"{disabled}>{label}</button>",
-        c.id
+        "<button class=\"run\" data-talk=\"{id}\" data-action=\"{name}\"{disabled}>{label}</button>"
     );
     let result = j.answer.as_ref().map(|text| {
         format!(
@@ -615,7 +615,10 @@ mod tests {
 
     #[test]
     fn only_the_current_talk_can_be_stopped() {
-        assert!(!status_bar(None, &[]).contains("<button"));
+        let stopped = status_bar(None, &[job(None)]);
+        assert!(stopped.contains("disabled>discuss</button>"));
+        assert!(stopped.contains("disabled>:refine</button>"));
+        assert!(!stopped.contains("class=\"stop\""));
         let running = status_bar(Some(&talk("<x>")), &[]);
         assert!(running.starts_with("<span class=\"live\">"));
         assert!(running.contains("data-talk=\"7\"") && running.contains(">:&lt;x&gt;</button>"));
