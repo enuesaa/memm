@@ -24,7 +24,7 @@ if (tabs.length > 0) {
   });
 }
 
-// 文書どうしのリンク([計画](PLAN.md) など)は、タブの切り替えにする
+// 文書どうしのリンク([成果物](ARTIFACT.md) など)は、タブの切り替えにする
 for (const a of document.querySelectorAll('article a, section a')) {
   const file = (a.getAttribute('href') ?? '').replace(/^\.\//, '');
   const tab = tabs.find((t) => t.hash === `#${file}`);

@@ -6,23 +6,27 @@ use clap::Subcommand;
 /// 最初からある action(名前, 説明, プロンプト)。`action edit` で上書きでき、`action rm` で元に戻る。
 pub const BUILTIN: [(&str, &str, &str); 2] = [
     (
-        "plan",
-        "議論して計画を立てる",
+        "discuss",
+        "相談相手になる",
         "\
-議論の内容をもとに、計画を立ててください。
-- NOTE.md を読み、必要なら、README.md の lookup にあるディレクトリも調べる。変更はしない。
-- NOTE.md の未決事項が計画を左右するなら、書く前に私に確認する。
-- 計画を PLAN.md に書く。作業はチェックリスト(`- [ ]`)にする。
-- すでに内容があれば、終えた作業と私が書いた項目を残して更新する。",
+README.md の goal を踏まえて、私の相談相手になってください。
+- 質問攻めにしない。まず自分の考えや案を理由と一緒に出し、私の反応を受けて一緒に考えを深める。
+- 分からないことは、README.md、NOTE.md、ARTIFACT.md や lookup にあるディレクトリを調べるか、仮定を置いて「こう考えた」と伝えて進める。聞くのは、答え次第で話の方向が大きく変わるときだけ。1回の返事で1つまで。
+- 論点を一度に並べず、大事なものから話す。1回の返事は短くする。
+- 成果物は ARTIFACT.md に書く。調べた結果、比較、設計、文案、決めたこと、計画など、後で読み返す価値のあるものはすべて成果物とする。頼まれるのを待たず、形になったところから書き、話が進んだら更新する。
+- やることが決まったら、ARTIFACT.md にチェックリスト(`- [ ]`)で書く。終えた作業と私が書いた項目は残す。
+- まだ形になっていないものは NOTE.md に書く。後回しにしたこと、気になっていること、途中の考えなど。形になったら ARTIFACT.md に移し、NOTE.md から消す。
+- README.md の本文に作業の指示があっても、まず話し合う。lookup にあるディレクトリは、会話で頼まれたときだけ変更する。
+- README.md の frontmatter は変更しない。",
     ),
     (
         "apply",
-        "計画に沿って変更する",
+        "決めたことに沿って変更する",
         "\
-計画に沿って、README.md の lookup にあるディレクトリを変更してください。
-- PLAN.md を読み、作業を上から順に進める。終えた作業にはチェックを付ける。
-- 計画がない、または計画どおりに進められない場合は、変更する前に私に確認する。
-- 計画にある範囲だけを変更し、テストなどで動作を確かめる。コミットと push はしない。",
+ARTIFACT.md に沿って、README.md の lookup にあるディレクトリを変更してください。
+- ARTIFACT.md を読み、チェックリストの作業を上から順に進める。終えた作業にはチェックを付ける。
+- やることが書かれていない、または書かれたとおりに進められない場合は、変更する前に私に確認する。
+- 書かれている範囲だけを変更し、テストなどで動作を確かめる。コミットと push はしない。",
     ),
 ];
 
@@ -145,8 +149,8 @@ fn print_all(db: &db::Db) -> Res {
     Ok(0)
 }
 
-/// `memm plan [補足]` や `memm :<name> [補足]`。
-/// エージェントの会話の中(`!memm plan`)では、起動せずに依頼を出力し、その会話で続けさせる。
+/// `memm discuss [補足]` や `memm :<name> [補足]`。
+/// エージェントの会話の中(`!memm discuss`)では、起動せずに依頼を出力し、その会話で続けさせる。
 /// `~/.memm/<name>/` の配下ならそのプロジェクトで、それ以外は選ばせて実行する。
 pub fn run(args: &[String]) -> Res {
     let first = args.first().map(String::as_str).unwrap_or("");
@@ -196,11 +200,11 @@ mod tests {
     #[test]
     fn only_custom_actions_need_a_colon() {
         assert_eq!(
-            (label("plan"), label("review")),
-            ("plan".into(), ":review".into())
+            (label("discuss"), label("review")),
+            ("discuss".into(), ":review".into())
         );
-        for word in ["plan", ":plan"] {
-            assert_eq!(parse_label(word), Some("plan"));
+        for word in ["discuss", ":discuss"] {
+            assert_eq!(parse_label(word), Some("discuss"));
         }
         assert_eq!(parse_label(":review"), Some("review"));
         assert_eq!(parse_label("review"), None);

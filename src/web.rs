@@ -188,7 +188,7 @@ impl Site {
 }
 
 /// プロジェクト直下の .md(通常のファイルだけ。シンボリックリンクは除く)。
-/// README, NOTE, PLAN を先に、残りは名前順。
+/// README, NOTE, ARTIFACT を先に、残りは名前順。
 fn md_files(dir: &Path) -> Vec<(String, u128)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return vec![];
@@ -207,7 +207,7 @@ fn md_files(dir: &Path) -> Vec<(String, u128)> {
         })
         .collect();
     let rank = |n: &str| {
-        let order = [README, "NOTE.md", "PLAN.md"];
+        let order = [README, "NOTE.md", "ARTIFACT.md"];
         order.iter().position(|o| *o == n).unwrap_or(order.len())
     };
     files.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then(a.cmp(b)));
@@ -373,7 +373,7 @@ mod tests {
         .unwrap();
         fs::write(d.join("NOTE.md"), "# NOTE\n<script>alert(1)</script>\n").unwrap();
         fs::write(d.join("メモ.md"), "日本語\n").unwrap();
-        fs::write(d.join("PLAN.md"), "# PLAN\n").unwrap();
+        fs::write(d.join("ARTIFACT.md"), "# ARTIFACT\n").unwrap();
         fs::write(d.join("secret.txt"), "himitsu").unwrap();
         d
     }
@@ -459,9 +459,9 @@ mod tests {
             "<div id=\"status\"",
             "<header><article><h1>p</h1>",
             "<aside><pre class=\"fm\"><code>lookup: []",
-            "<nav><a href=\"#NOTE.md\">NOTE</a><a href=\"#PLAN.md\">PLAN</a>",
+            "<nav><a href=\"#NOTE.md\">NOTE</a><a href=\"#ARTIFACT.md\">ARTIFACT</a>",
             ">メモ</a></nav>",
-            "<section><h1>PLAN</h1>",
+            "<section><h1>ARTIFACT</h1>",
             "<section><p>日本語</p>",
         ];
         assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])));
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn page_without_files_or_tabs() {
         let d = project_dir("few");
-        for f in ["NOTE.md", "PLAN.md", "メモ.md"] {
+        for f in ["NOTE.md", "ARTIFACT.md", "メモ.md"] {
             fs::remove_file(d.join(f)).unwrap();
         }
         assert!(!get(&d, "/").body.contains("<nav>"));

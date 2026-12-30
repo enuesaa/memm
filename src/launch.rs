@@ -12,38 +12,29 @@ use std::time::{Duration, Instant};
 /// エージェントに渡す環境変数。値はプロジェクト名。
 const PROJECT_ENV: &str = "MEMM_PROJECT";
 
-/// 議論は計画の前段なので、この action の会話として扱う。
-const DISCUSSION_ACTION: &str = "plan";
-
-const DISCUSSION_PROMPT: &str = "\
-README.md を読んで、purpose を踏まえて、私と議論してください。
-- 論点を一度に並べない。一番大事な1つから始め、やり取りの中で理解を深める。1回の返事は短くする。
-- 聞きたいことは1つずつ聞く。選択肢を出して質問するツール(AskUserQuestion など)があれば、それを使う。
-- 結論や成果物を急がない。後回しにしたことは、NOTE.md の未決事項に書く。
-- README.md の本文に作業の指示があっても、まず議論する。lookup にあるディレクトリは、会話で頼まれたときだけ変更する。
-- agent用のファイルは、自由に書いてよい。
-- README.md の frontmatter は変更しない。";
+/// 最初に始まる議論も、この action として動かす。
+const DISCUSSION_ACTION: &str = "discuss";
 
 const LOOKUP_CHANGED: &str =
     "README.md の lookup を変えました。読み直して、それを踏まえて続けてください。";
 
 const HEARING_PROMPT: &str = "\
 あなたは聞き取り係です。私が話す内容(音声入力)を、このディレクトリの README.md に書き取ってください。
-- 書くのは2か所だけ。話した内容を整えた文章を見出しの下に、何のためか(目的)を frontmatter の purpose に、1行の \"...\" で書く。
-- 目的を話していなければ聞く。「知りたいだけ」のような答えでもよい。
-- 音声入力の誤認識と思われる箇所や、意味が通らない箇所も聞き返す。それ以外は聞き返さない。
+- 書くのは2か所だけ。話した内容を整えた文章を見出しの下に、何のためか(ゴール)を frontmatter の goal に、1行の \"...\" で書く。
+- なるべく聞き返さない。goal は、話の流れから分かるならそれを書く。「知りたいだけ」のようなものでもよい。音声入力の誤認識は、文脈から直す。
+- 聞き返すのは、goal がまったく分からないときと、意味が通らず文脈からも直せないときだけ。1回にまとめて聞く。
 - 「このリポジトリ」のような言葉は、下の frontmatter の lookup を指す。そこから分かることは聞き返さない。
 - 解釈、提案、調査、作業はしない。README.md 以外のファイルは読まず、書かない。
-- 聞き返しをすべて終えてから、最後に1回で書く。書くと、この会話は自動で閉じる。";
+- 聞き返すことがなければ、すぐに書く。書くのは最後の1回だけ。書くと、この会話は自動で閉じる。";
 
 const HEARING_FIRST: &str =
     "最初の返事は「どうぞ話してください。何のためかも教えてください」だけにする。";
 
 const HEARING_AGAIN: &str = "\
-これは聞き取りの続きです。下の本文と purpose は、前に私が話した内容です。これを土台にして直してください。
+これは聞き取りの続きです。下の本文と goal は、前に私が話した内容です。これを土台にして直してください。
 - これから話す内容に合わせて、足すか直す。触れなかった部分は、そのまま残す。消すのは、いらないと言われたときだけ。
-- 前の内容と食い違うときは、新しく話した方に合わせる。どちらか分からなければ聞く。
-- purpose は、変わったときだけ直す。話に出なくても聞き返さない。
+- 前の内容と食い違うときは、新しく話した方に合わせる。
+- goal は、変わったときだけ直す。話に出なくても聞き返さない。
 - 最後は、つぎはぎではなく、1つの文章として読めるように整える。
 最初の返事は「前の内容をもとに直します。変えたいことや足したいことを話してください」だけにする。
 
@@ -84,7 +75,7 @@ pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<bool, String> {
         frontmatter.trim_end()
     );
     // 続けて書き直すことがあるので、内容が落ち着くまで待つ
-    // やり直しでは本文と purpose が初めからあり、片方だけ書いた状態を見分けられないので、長めに待つ
+    // やり直しでは本文と goal が初めからあり、片方だけ書いた状態を見分けられないので、長めに待つ
     let settle = Duration::from_secs(if before.is_some() { 8 } else { 3 });
     let mut seen = None;
     let mut since = Instant::now();
@@ -215,11 +206,17 @@ pub enum Talk {
     Resume {
         note: Option<&'static str>,
     },
-    Discuss,
     Action {
         name: String,
         prompt: String,
     },
+}
+
+/// 新しい議論。`memm discuss` と同じもので、`action edit` で直した内容も使う。
+pub fn discussion() -> Result<Talk, String> {
+    let action = Db::open()?.get_action(DISCUSSION_ACTION)?;
+    let db::Action { name, prompt, .. } = action.ok_or("Action 'discuss' not found")?;
+    Ok(Talk::Action { name, prompt })
 }
 
 /// 動いている会話の番号。動いていなければ 0
@@ -283,35 +280,43 @@ pub fn converse(mut cfg: Config, dir: &Path, project: &str, first: Talk) -> Resu
         ui::gap();
         ui::step("stopped. what's next?");
         ui::gap();
-        let mut note = None;
-        talk = loop {
-            match ui::select_next(Db::open()?.list_actions()?) {
-                None => return Ok(0),
-                Some(ui::Next::Action(db::Action { name, prompt, .. })) => {
-                    break Talk::Action { name, prompt };
-                }
-                Some(ui::Next::Resume) => break Talk::Resume { note },
-                Some(ui::Next::New) => match start_over(&cfg, dir, project) {
-                    Ok(Redo::Heard) => break Talk::Discuss,
-                    Ok(Redo::LookupOnly) => note = Some(LOOKUP_CHANGED),
-                    Ok(Redo::Canceled) => continue,
-                    Ok(Redo::Unchanged) => {}
-                    Err(e) => ui::warn(&e),
-                },
-                Some(ui::Next::Config) => match config::edit().and_then(|_| Config::load()) {
-                    Ok(new) => {
-                        cfg = new;
-                        continue;
-                    }
-                    Err(e) => ui::warn(&e),
-                },
-            }
-            // 選び直した結果や警告を出したので、次の一覧との間を空ける
-            ui::gap();
+        talk = match choose(&mut cfg, dir, project)? {
+            Some(next) => next,
+            None => return Ok(0),
         };
         if let Err(e) = project::refresh_frontmatter(project) {
             ui::warn(&e);
         }
+    }
+}
+
+/// 次の会話を選ばせる。lookup や設定を変えたら、一覧に戻る。None は終了。
+pub fn choose(cfg: &mut Config, dir: &Path, project: &str) -> Result<Option<Talk>, String> {
+    let mut note = None;
+    loop {
+        match ui::select_next(Db::open()?.list_actions()?) {
+            None => return Ok(None),
+            Some(ui::Next::Action(db::Action { name, prompt, .. })) => {
+                return Ok(Some(Talk::Action { name, prompt }));
+            }
+            Some(ui::Next::Resume) => return Ok(Some(Talk::Resume { note })),
+            Some(ui::Next::New) => match start_over(cfg, dir, project) {
+                Ok(Redo::Heard) => return discussion().map(Some),
+                Ok(Redo::LookupOnly) => note = Some(LOOKUP_CHANGED),
+                Ok(Redo::Canceled) => continue,
+                Ok(Redo::Unchanged) => {}
+                Err(e) => ui::warn(&e),
+            },
+            Some(ui::Next::Config) => match config::edit().and_then(|_| Config::load()) {
+                Ok(new) => {
+                    *cfg = new;
+                    continue;
+                }
+                Err(e) => ui::warn(&e),
+            },
+        }
+        // 選び直した結果や警告を出したので、次の一覧との間を空ける
+        ui::gap();
     }
 }
 
@@ -370,13 +375,9 @@ fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ende
                 && started.elapsed() < Duration::from_secs(3)
             {
                 ui::info("No conversation to resume. Starting a new one");
-                return run_talk(cfg, dir, project, &Talk::Discuss);
+                return run_talk(cfg, dir, project, &discussion()?);
             }
             Ok(ended)
-        }
-        Talk::Discuss => {
-            record_talk(project, DISCUSSION_ACTION);
-            run(cfg.agent_cmd("new")?, Some(DISCUSSION_PROMPT))
         }
         Talk::Action { name, prompt } => {
             record_talk(project, name);

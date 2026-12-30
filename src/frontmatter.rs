@@ -7,8 +7,8 @@ const MANAGED_KEYS: [&str; 2] = ["files", "forAgents"];
 /// 文言は意図して決めたもの。頼まれない限り変えない(README の「開発」)。
 const MANAGED: &str = "files:
   README.md: 人間用
-  PLAN.md: agent用。計画
-  NOTE.md: agent用。メモと未決事項
+  ARTIFACT.md: agent用。成果物はここに書く
+  NOTE.md: agent用。メモ。まだ形になっていないもの
 ";
 
 /// YAML のダブルクォート文字列にする。ディレクトリ名に `:` や `#` があっても壊れない。
@@ -29,7 +29,7 @@ fn yaml_quote(s: &str) -> String {
 pub fn readme(name: &str, dirs: &[String]) -> String {
     let entries: Vec<DirEntry> = dirs.iter().map(|d| DirEntry::new(d)).collect();
     let lookup = lookup_yaml(&entries);
-    format!("---\npurpose: \"\"\n{lookup}{MANAGED}---\n\n# {name}\n")
+    format!("---\ngoal: \"\"\n{lookup}{MANAGED}---\n\n# {name}\n")
 }
 
 fn lookup_yaml(entries: &[DirEntry]) -> String {
@@ -72,7 +72,7 @@ pub fn append_body(text: &str, paragraph: &str) -> String {
 /// memm が読む欄。ほかの欄は無視する。
 #[derive(Deserialize, Default, Debug)]
 pub struct Meta {
-    pub purpose: Option<String>,
+    pub goal: Option<String>,
     /// lookupDirs は以前の名前
     #[serde(rename = "lookup", alias = "lookupDirs")]
     pub dirs: Option<Vec<DirEntry>>,
@@ -123,10 +123,10 @@ pub fn parse(text: &str) -> Result<Meta, String> {
     }
 }
 
-/// 目的と指示の両方が書かれているか。
+/// ゴールと指示の両方が書かれているか。
 pub fn is_heard(text: &str) -> bool {
-    let purpose = parse(text).ok().and_then(|m| m.purpose);
-    purpose.is_some_and(|p| !p.trim().is_empty()) && first_body_line(text).is_some()
+    let goal = parse(text).ok().and_then(|m| m.goal);
+    goal.is_some_and(|p| !p.trim().is_empty()) && first_body_line(text).is_some()
 }
 
 /// `#123` のように空白が続かないものは、見出しではない。
@@ -236,13 +236,13 @@ mod tests {
     }
 
     #[test]
-    fn heard_needs_purpose_and_body() {
+    fn heard_needs_goal_and_body() {
         let blank = readme("x", &[]);
-        let purpose = blank.replace("purpose: \"\"", "purpose: \"知りたいだけ\"");
+        let goal = blank.replace("goal: \"\"", "goal: \"知りたいだけ\"");
         assert!(!is_heard(&blank));
-        assert!(!is_heard(&purpose));
+        assert!(!is_heard(&goal));
         assert!(!is_heard(&append_body(&blank, "本文")));
-        let done = append_body(&purpose, "本文");
+        let done = append_body(&goal, "本文");
         assert!(is_heard(&done));
         assert_eq!(apply_managed(&done).unwrap(), done);
     }
@@ -278,15 +278,15 @@ mod tests {
 
     #[test]
     fn lookup_is_replaced_in_place() {
-        let old = "---\npurpose: p\nlookup:\n- path: ~/a\n  note: \"n: 1\"\n- path: ~/b\nother: 1\n---\n\n# t\n\n本文\n";
+        let old = "---\ngoal: p\nlookup:\n- path: ~/a\n  note: \"n: 1\"\n- path: ~/b\nother: 1\n---\n\n# t\n\n本文\n";
         let dirs = ["~/c d".to_string(), "~/a".to_string()];
         let new = set_lookup(old, &dirs).unwrap();
         assert_eq!(
             new,
-            "---\npurpose: p\nlookup:\n  - path: \"~/c d\"\n  - path: \"~/a\"\n    note: \"n: 1\"\nother: 1\n---\n\n# t\n\n本文\n"
+            "---\ngoal: p\nlookup:\n  - path: \"~/c d\"\n  - path: \"~/a\"\n    note: \"n: 1\"\nother: 1\n---\n\n# t\n\n本文\n"
         );
         let none = set_lookup(&new, &[]).unwrap();
-        assert!(none.contains("purpose: p\nlookup: []\nother: 1\n"));
+        assert!(none.contains("goal: p\nlookup: []\nother: 1\n"));
         assert!(set_lookup("---\nlookup: 1\n---\n", &dirs).is_err());
         assert!(set_lookup("---\nfoo\n", &dirs).is_err());
     }

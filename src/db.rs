@@ -176,7 +176,7 @@ mod tests {
             let actions = db.list_actions().unwrap();
             actions.into_iter().map(|a| a.name).collect()
         };
-        assert_eq!(names(&db), ["plan", "apply", "aaa"]);
+        assert_eq!(names(&db), ["discuss", "apply", "aaa"]);
         assert_eq!(db.get_action("apply").unwrap().unwrap().prompt, "y");
         assert!(db.remove_action("apply").unwrap());
         assert_ne!(db.get_action("apply").unwrap().unwrap().prompt, "y");
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn last_talk_is_kept_per_project() {
         let db = db();
-        db.set_last_talk("a", "plan").unwrap();
+        db.set_last_talk("a", "discuss").unwrap();
         db.set_last_talk("a", "apply").unwrap();
         assert_eq!(db.last_talk("a").unwrap().as_deref(), Some("apply"));
         assert_eq!(db.last_talk("b").unwrap(), None);

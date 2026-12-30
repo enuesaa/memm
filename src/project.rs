@@ -98,8 +98,8 @@ pub fn create(name: &str, dirs: &[String]) -> Result<PathBuf, String> {
         fs::write(d.join(file), body).map_err(|e| format!("Failed to write {file}: {e}"))
     };
     write("README.md", frontmatter::readme(name, dirs))?;
-    write("NOTE.md", "# NOTE\n\n## 未決事項\n".to_string())?;
-    write("PLAN.md", "# PLAN\n".to_string())?;
+    write("NOTE.md", "# NOTE\n".to_string())?;
+    write("ARTIFACT.md", "# ARTIFACT\n".to_string())?;
     Ok(d)
 }
 

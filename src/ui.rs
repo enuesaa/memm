@@ -235,10 +235,10 @@ pub enum Next {
     Config,
 }
 
-/// ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
+/// プロジェクトを開いたときと、ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
 pub fn select_next(mut actions: Vec<db::Action>) -> Option<Next> {
     let mut items = vec![
-        picker::Item::new("resume", "", "さっきの会話に戻る"),
+        picker::Item::new("resume", "", "前の会話に戻る"),
         picker::Item::new("new", "", "見に行くディレクトリと指示を見直す"),
     ];
     let first = items.len();
