@@ -20,7 +20,7 @@ if (tabs.length > 0) {
     if (index < 0) return;
     show(index);
     // 長い文書の途中で切り替えたら、次の文書は先頭から見せる
-    if (tabs[index].parentElement.getBoundingClientRect().top <= 0) docs[index].scrollIntoView();
+    if (tabs[index].parentElement.getBoundingClientRect().top <= bar.offsetHeight) docs[index].scrollIntoView();
   });
 }
 
@@ -31,29 +31,45 @@ for (const a of document.querySelectorAll('article a, section a')) {
   if (tab) a.href = tab.hash;
 }
 
-// 終了を頼んだら、次の会話が始まるまで、再読み込みしても一覧を開いたままにする
-const stop = document.querySelector('#actions .stop');
-if (sessionStorage.following) {
-  if (stop && !stop.disabled) sessionStorage.removeItem('following');
-  else document.querySelector('#actions').showPopover();
+const bar = document.querySelector('#status');
+const stop = bar.querySelector('.stop');
+
+// memm につながらない間は、進行中と見せない。つながったら、状態が違うので再読み込みされる
+function gone() {
+  document.body.dataset.state = 'gone';
+  bar.className = '';
+  bar.textContent = 'memm が終了しています';
 }
+
+// 普段は running。カーソルを乗せると、押したらどうなるかを見せる。
 // 押し間違いで終了しないよう、2回目で終了する。ほかを押したら元に戻す
+let asked = false;
+function relabel() {
+  if (!stop || stop.disabled) return;
+  const aimed = stop.matches(':hover, :focus-visible');
+  stop.classList.toggle('asked', asked);
+  stop.textContent = asked ? 'sure?' : aimed ? 'stop' : 'running';
+}
+for (const type of ['mouseenter', 'mouseleave', 'focus', 'blur']) stop?.addEventListener(type, relabel);
 document.addEventListener('click', (e) => {
-  if (stop && e.target !== stop && !stop.disabled) stop.textContent = '進行中';
+  if (e.target === stop) return;
+  asked = false;
+  relabel();
 });
 stop?.addEventListener('click', async () => {
-  if (stop.textContent === '進行中') {
-    stop.textContent = '終了します？';
+  if (!asked) {
+    asked = true;
+    relabel();
     return;
   }
   stop.disabled = true;
-  stop.textContent = '終了中…';
+  stop.classList.remove('asked');
+  stop.textContent = 'stopping…';
   try {
     const r = await fetch(`/api/stop?${stop.dataset.talk}`, { method: 'POST' });
-    if (r.ok) sessionStorage.following = '1';
-    else location.reload(); // もう別の会話になっている
+    if (!r.ok) location.reload(); // もう別の会話になっている
   } catch (e) {
-    stop.textContent = 'memm が終了しています';
+    gone();
   }
 });
 
@@ -63,7 +79,9 @@ setInterval(async () => {
     const [now, shown] = [await r.text(), document.body.dataset.state];
     if (now === shown) return;
     // 一覧を読んでいる間は、会話が変わったときだけ再読み込みする
-    const reading = document.querySelector('#actions:popover-open') && !sessionStorage.following;
+    const reading = document.querySelector('#actions:popover-open');
     if (!reading || now.split('\n')[0] !== shown.split('\n')[0]) location.reload();
-  } catch (e) {}
+  } catch (e) {
+    gone();
+  }
 }, 2000);

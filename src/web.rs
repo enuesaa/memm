@@ -263,51 +263,50 @@ impl Site {
             })
             .collect();
         let title = html_escape(&self.project);
-        let actions = action_list(&(self.actions)(), (self.current)(&self.project).as_ref());
+        let current = (self.current)(&self.project);
+        let status = status_bar(current.as_ref());
+        let actions = action_list(&(self.actions)(), current.as_ref());
         format!(
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>{head}</head>\
-         <body data-state=\"{state}\">{header}{nav}<main>{sections}</main>{actions}</body></html>"
+         <body data-state=\"{state}\">{status}{header}{nav}<main>{sections}</main>{actions}</body></html>"
         )
     }
 }
 
-/// action の一覧。隅のボタンで開く。実行や編集はできない。進行中の会話だけ、押して終了できる。
+/// 画面の上端に出す帯。進行中の会話を見せ、押して終了できる。会話がなければ空にして、CSS で隠す。
+fn status_bar(current: Option<&Current>) -> String {
+    let Some(c) = current else {
+        return "<div id=\"status\"></div>".to_string();
+    };
+    let (disabled, label) = match c.stopping {
+        true => (" disabled", "stopping…"),
+        false => ("", "running"),
+    };
+    let action = html_escape(&action::label(&c.action));
+    format!(
+        "<div id=\"status\" class=\"live\"><p>{action}</p>\
+         <button class=\"stop\" data-talk=\"{}\" title=\"終了して、ターミナルで次を選ぶ\"{disabled}>{label}</button></div>",
+        c.id
+    )
+}
+
+/// action の一覧。隅のボタンで開く。見るだけで、実行や編集はできない。
 fn action_list(actions: &[Action], current: Option<&Current>) -> String {
-    let button = current.map_or(String::new(), |c| {
-        let (disabled, label) = match c.stopping {
-            true => (" disabled", "終了中…"),
-            false => ("", "進行中"),
-        };
-        format!(
-            "<button class=\"stop\" data-talk=\"{}\" title=\"終了して、ターミナルで次を選ぶ\"{disabled}>{label}</button>",
-            c.id
-        )
-    });
-    let running = current.map(|c| &c.action);
-    let mut items: String = actions
+    let items: String = actions
         .iter()
         .map(|a| {
-            let (class, stop) = match running == Some(&a.name) {
-                true => (" class=\"running\"", button.as_str()),
-                false => ("", ""),
+            let class = match current.is_some_and(|c| c.action == a.name) {
+                true => " class=\"running\"",
+                false => "",
             };
             let [name, description, prompt] =
                 [&action::label(&a.name), &a.description, &a.prompt].map(|s| html_escape(s));
             format!(
-                "<div{class}><details><summary><code>{name}</code> {description}</summary><pre>{prompt}</pre></details>{stop}</div>"
+                "<div{class}><details><summary><code>{name}</code> {description}</summary><pre>{prompt}</pre></details></div>"
             )
         })
         .collect();
-    // もう一覧にない action の会話
-    if let Some(name) = running
-        && !actions.iter().any(|a| a.name == *name)
-    {
-        items.insert_str(
-            0,
-            &format!("<div><p>{}</p>{button}</div>", html_escape(name)),
-        );
-    }
     format!(
         "<button class=\"corner\" popovertarget=\"actions\" title=\"actions\" aria-label=\"actions\">⚡</button>\
          <div id=\"actions\" popover>{items}</div>"
@@ -457,6 +456,7 @@ mod tests {
         let body = get(&d, "/").body;
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in {body}"));
         let order = [
+            "<div id=\"status\"",
             "<header><article><h1>p</h1>",
             "<aside><pre class=\"fm\"><code>lookup: []",
             "<nav><a href=\"#NOTE.md\">NOTE</a><a href=\"#PLAN.md\">PLAN</a>",
@@ -483,17 +483,17 @@ mod tests {
 
     #[test]
     fn only_the_current_talk_can_be_stopped() {
-        let list = |current: Option<Current>| action_list(&actions(), current.as_ref());
-        assert!(!list(None).contains("class=\"stop\""));
-        let running = list(Some(talk("review")));
-        assert!(running.contains("</details><button class=\"stop\" data-talk=\"7\""));
-        assert_eq!(running.matches("進行中").count(), 1);
-        assert!(list(Some(talk("<x>"))).contains("<p>&lt;x&gt;</p><button"));
+        assert!(!status_bar(None).contains("<button"));
+        let running = status_bar(Some(&talk("<x>")));
+        assert!(running.contains("<p>:&lt;x&gt;</p>"));
+        assert!(running.contains("data-talk=\"7\"") && running.contains(">running</button>"));
         let stopping = Current {
             stopping: true,
             ..talk("review")
         };
-        assert!(list(Some(stopping)).contains(" disabled>終了中…</button>"));
+        assert!(status_bar(Some(&stopping)).contains(" disabled>stopping…</button>"));
+        let marked = |action| action_list(&actions(), Some(&talk(action))).contains("\"running\"");
+        assert!(marked("review") && !marked("other"));
 
         let d = project_dir("stop");
         let own = Some("http://localhost:3000");
