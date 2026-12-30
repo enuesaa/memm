@@ -79,10 +79,12 @@ impl Config {
             put(format!("agents.{name}.new"), new);
             put(format!("agents.{name}.resume"), resume);
         }
-        // やり取りをせずに終わる起動。ほかのエージェントは確かめていないので、既定値を持たない
+        // やり取りをせずに終わる起動。lookup のディレクトリは、読むことだけを許可する。
+        // 値をいくつも取るオプションなので、依頼文の直前には置かない。
+        // ほかのエージェントは確かめていないので、既定値を持たない
         put(
             "agents.claude.run".into(),
-            "claude -p --permission-mode acceptEdits",
+            "claude --allowedTools Read,Grep,Glob --permission-mode acceptEdits -p",
         );
         for (k, v) in overrides {
             if validate_key(k).is_ok() {

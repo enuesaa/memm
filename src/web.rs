@@ -8,7 +8,7 @@
 //! - 返すのはプロジェクト直下の .md だけ。ファイル名を URL で受け取らないので、外のファイルは指定できない
 //! - Markdown 内の生の HTML は文字として表示し、CSP でスクリプトと外部の読み込みを止める
 
-use crate::launch::{self, Current, Job};
+use crate::launch::{self, Current, Job, JobState};
 use crate::{action, frontmatter, term};
 use pulldown_cmark::{Event, Options, Parser};
 use std::path::{Path, PathBuf};
@@ -242,8 +242,10 @@ impl Site {
             .unwrap_or_default();
         let jobs: String = (self.jobs)()
             .iter()
-            .filter(|j| j.running || j.error.is_some())
-            .map(|j| format!(" {}:{}", j.name, j.running))
+            .filter_map(|j| {
+                let running = *j.state.as_ref()? == JobState::Running;
+                Some(format!(" {}:{running}", j.name))
+            })
             .collect();
         let files: String = files.iter().map(|(n, t)| format!("{n} {t}\n")).collect();
         format!("{talk}{jobs}\n{files}")
@@ -302,7 +304,7 @@ impl Site {
     }
 }
 
-/// 画面の上端に出す帯。進行中の会話を見せ、押して終了できる。やり取りをしない action は、並べて実行できる。会話がなければ空にして、CSS で隠す。
+/// 画面の上端に出す帯。進行中の会話を見せ、押して終了できる。やり取りをしない action は、並べて実行でき、終わったら返事を読める。会話がなければ空にして、CSS で隠す。
 fn status_bar(current: Option<&Current>, jobs: &[Job]) -> String {
     let Some(c) = current else {
         return "<div id=\"status\"></div>".to_string();
@@ -317,12 +319,24 @@ fn status_bar(current: Option<&Current>, jobs: &[Job]) -> String {
         .map(|j| {
             let label = html_escape(&action::label(&j.name));
             let name = html_escape(&j.name);
-            let (attrs, more) = match (&j.error, j.running) {
-                (_, true) => (" disabled".to_string(), "…"),
-                (Some(e), _) => (format!(" title=\"{}\"", html_escape(e)), " ✗"),
-                _ => (String::new(), ""),
+            let (attrs, more, result) = match &j.state {
+                Some(JobState::Running) => (" disabled", "…", None),
+                Some(JobState::Done(text)) => ("", "", Some(("✓", text))),
+                Some(JobState::Failed(text)) => ("", "", Some(("✗", text))),
+                None => ("", "", None),
             };
-            format!("<button class=\"run\" data-action=\"{name}\"{attrs}>{label}{more}</button>")
+            let run = format!(
+                "<button class=\"run\" data-action=\"{name}\"{attrs}>{label}{more}</button>"
+            );
+            let result = result.map(|(mark, text)| {
+                let body = render_markdown(text).1;
+                format!(
+                    "<button class=\"run\" popovertarget=\"result-{name}\">{mark}</button>\
+                     <article id=\"result-{name}\" class=\"result\" popover><button class=\"copy\" data-text=\"{}\">copy</button>{body}</article>",
+                    html_escape(text)
+                )
+            });
+            format!("<span>{run}{}</span>", result.unwrap_or_default())
         })
         .collect();
     format!(
@@ -419,11 +433,10 @@ mod tests {
         }
     }
 
-    fn job(running: bool, error: Option<&str>) -> Job {
+    fn job(state: Option<JobState>) -> Job {
         Job {
             name: "refine".to_string(),
-            running,
-            error: error.map(String::from),
+            state,
         }
     }
 
@@ -434,7 +447,7 @@ mod tests {
             port: PORT,
             current: |_| Some(talk("review")),
             stop: |id| id == 7,
-            jobs: || vec![job(false, None)],
+            jobs: || vec![job(None)],
             run: |_, _, name| name == "refine",
             pid: 9,
             exit: || {},
@@ -536,8 +549,14 @@ mod tests {
         assert_eq!(post(&d, "/api/run?discuss", own), 409);
         assert_eq!(post(&d, "/api/run?refine", None), 403);
         let bar = |j| status_bar(Some(&talk("discuss")), &[j]);
-        assert!(bar(job(true, None)).contains(&format!("{button} disabled>:refine…<")));
-        assert!(bar(job(false, Some("<e>"))).contains(&format!("{button} title=\"&lt;e&gt;\">")));
+        assert!(
+            bar(job(Some(JobState::Running))).contains(&format!("{button} disabled>:refine…<"))
+        );
+        let done = bar(job(Some(JobState::Done("- **a**".to_string()))));
+        assert!(done.contains("popovertarget=\"result-refine\">✓</button>"));
+        assert!(done.contains("<strong>a</strong>"));
+        assert!(done.contains("data-text=\"- **a**\">copy</button>"));
+        assert!(bar(job(Some(JobState::Failed("<e>".to_string())))).contains(">✗</button>"));
     }
 
     #[test]

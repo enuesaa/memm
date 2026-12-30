@@ -96,7 +96,7 @@ if (stop) {
 }
 
 // 会話はそのままで、裏で実行する。終わると状態が変わり、再読み込みされる
-for (const button of bar.querySelectorAll('.run')) {
+for (const button of bar.querySelectorAll('.run[data-action]')) {
   button.addEventListener('click', async () => {
     button.disabled = true;
     try {
@@ -105,6 +105,14 @@ for (const button of bar.querySelectorAll('.run')) {
     } catch (e) {
       gone();
     }
+  });
+}
+
+for (const button of bar.querySelectorAll('.copy')) {
+  button.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(button.dataset.text);
+    button.textContent = '✓';
+    setTimeout(() => { button.textContent = 'copy'; }, 1500);
   });
 }
 
@@ -120,8 +128,8 @@ setInterval(async () => {
     failures = 0;
     // 終了を待つ間に再読み込みすると、つながらない画面になる
     if (now === shown || exit.disabled) return;
-    // 履歴を読んでいる間は、会話が変わったときだけ再読み込みする
-    const reading = timeline?.matches(':popover-open');
+    // 履歴や返事を読んでいる間は、会話が変わったときだけ再読み込みする
+    const reading = document.querySelector(':popover-open');
     if (!reading || now.split('\n')[0] !== shown.split('\n')[0]) location.reload();
   } catch (e) {
     // 一度つながらないだけでは閉じない。終了を頼んだ後なら、すぐに閉じる

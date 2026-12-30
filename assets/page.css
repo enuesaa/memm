@@ -48,14 +48,15 @@ body[data-state="gone"] { --bar: 0px; }
 body[data-state="gone"] :is(#status, .exit) { display: none; }
 #status:empty { display: none; }
 body:has(> #status:empty) { --bar: 0px; }
-#status p { flex: 1; overflow: hidden; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
-#status.live p { color: #fff; font-size: 20px; font-weight: 700; }
+#status > p { flex: 1; overflow: hidden; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
+#status.live > p { color: #fff; font-size: 20px; font-weight: 700; }
 
 /* 文字が変わっても幅は動かさない */
 .stop { flex: none; width: 112px; height: 34px; padding: 0; border: 0; border-radius: 10px; background: var(--live-line); color: #fff; font-size: 16px; font-weight: 700; line-height: 34px; }
 .stop:hover { background: var(--live-hover); }
 .stop.asked { background: var(--live-ask); }
 .run { flex: none; height: 34px; padding: 0 14px; border: 0; border-radius: 10px; background: none; color: var(--live-text); font-size: 14px; }
+#status > span { flex: none; }
 .run:hover { background: var(--live-line); }
 .run:disabled { background: none; opacity: .5; cursor: default; }
 .stop:disabled { background: none; color: var(--live-text); cursor: default; }
@@ -140,7 +141,7 @@ button:hover { background: var(--line); }
 .corner { position: fixed; right: 20px; bottom: 20px; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border-radius: 50%; color: var(--muted); }
 .corner:hover { color: var(--strong); }
 .corner svg { width: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-#timeline {
+#timeline, .result {
   inset: auto 20px 76px auto;
   box-sizing: border-box;
   width: min(480px, calc(100vw - 40px));
@@ -154,8 +155,12 @@ button:hover { background: var(--line); }
   font-size: 14px;
   line-height: 1.7;
 }
+/* 実行した action の返事は、押したボタンのある帯のすぐ下に開く */
+.result { inset: calc(var(--bar) + 8px) max(24px, calc(50% - 336px)) auto auto; }
+.copy { position: sticky; top: 0; float: right; width: 60px; height: 28px; margin: 0 0 8px 12px; padding: 0; border-radius: 8px; color: var(--muted); font-size: 13px; }
+.copy:hover { color: var(--strong); }
 #timeline h1 { display: none; }
-#timeline > :last-child { margin-bottom: 0; }
+#timeline > :last-child, .result > :last-child { margin-bottom: 0; }
 /* 末尾に足していくので、新しいものを上に見せる */
 #timeline > ul { display: flex; flex-direction: column-reverse; gap: 8px; }
 #timeline > ul > li { margin: 0; }

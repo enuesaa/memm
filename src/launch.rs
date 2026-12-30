@@ -332,15 +332,22 @@ fn record_talk(project: &str, action: &str) {
 /// ビューアーから、`discuss` と並べて実行する action。
 pub struct Job {
     pub name: String,
-    pub running: bool,
-    /// 前の実行が失敗したときの、最後の出力
-    pub error: Option<String>,
+    /// まだ実行していなければ None
+    pub state: Option<JobState>,
 }
 
-/// ビューアーから実行したもの。動いている間は None、失敗したら最後の出力。うまくいけば消す。
-static JOBS: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, PartialEq)]
+pub enum JobState {
+    Running,
+    /// エージェントの最後の返事
+    Done(String),
+    /// 出力の全部
+    Failed(String),
+}
 
-fn jobs() -> MutexGuard<'static, BTreeMap<String, Option<String>>> {
+static JOBS: Mutex<BTreeMap<String, JobState>> = Mutex::new(BTreeMap::new());
+
+fn jobs() -> MutexGuard<'static, BTreeMap<String, JobState>> {
     JOBS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -355,8 +362,7 @@ pub fn list_jobs() -> Vec<Job> {
     names
         .filter(|name| !action::is_command(name))
         .map(|name| Job {
-            running: started.get(&name).is_some_and(Option::is_none),
-            error: started.get(&name).cloned().flatten(),
+            state: started.get(&name).cloned(),
             name,
         })
         .collect()
@@ -372,26 +378,19 @@ pub fn start_job(dir: &Path, project: &str, name: &str) -> bool {
         return false;
     };
     let mut started = jobs();
-    if started.get(name).is_some_and(Option::is_none) {
+    if started.get(name) == Some(&JobState::Running) {
         return false;
     }
-    started.insert(name.to_string(), None);
+    started.insert(name.to_string(), JobState::Running);
     let name = name.to_string();
     std::thread::spawn(move || {
-        let error = match cmd.output() {
-            Ok(out) if out.status.success() => None,
-            Ok(out) => {
-                let text = [out.stdout, out.stderr].concat();
-                let text = String::from_utf8_lossy(&text);
-                let last = text.lines().rfind(|l| !l.trim().is_empty());
-                Some(last.unwrap_or("failed").to_string())
-            }
-            Err(e) => Some(e.to_string()),
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+        let state = match cmd.output() {
+            Ok(out) if out.status.success() => JobState::Done(text(&out.stdout)),
+            Ok(out) => JobState::Failed(text(&[out.stdout, out.stderr].concat())),
+            Err(e) => JobState::Failed(e.to_string()),
         };
-        match error {
-            Some(e) => jobs().insert(name, Some(e)),
-            None => jobs().remove(&name),
-        };
+        jobs().insert(name, state);
     });
     true
 }

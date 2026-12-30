@@ -220,7 +220,7 @@ mod tests {
             let actions = db.list_actions().unwrap();
             actions.into_iter().map(|a| a.name).collect()
         };
-        assert_eq!(names(&db), ["discuss", "apply", "refine", "aaa"]);
+        assert_eq!(names(&db), ["discuss", "apply", "refine", "review", "aaa"]);
         assert_eq!(db.get_action("apply").unwrap().unwrap().prompt, "y");
         assert!(db.remove_action("apply").unwrap());
         assert_ne!(db.get_action("apply").unwrap().unwrap().prompt, "y");
