@@ -9,6 +9,7 @@ const MANAGED: &str = "files:
   README.md: 人間用
   ARTIFACT.md: agent用。成果物はここに書く
   NOTE.md: agent用。メモ。まだ形になっていないもの
+  TIMELINE.md: agent用。これまでの簡潔な履歴
 ";
 
 /// YAML のダブルクォート文字列にする。ディレクトリ名に `:` や `#` があっても壊れない。

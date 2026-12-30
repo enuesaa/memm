@@ -100,6 +100,7 @@ pub fn create(name: &str, dirs: &[String]) -> Result<PathBuf, String> {
     write("README.md", frontmatter::readme(name, dirs))?;
     write("NOTE.md", "# NOTE\n".to_string())?;
     write("ARTIFACT.md", "# ARTIFACT\n".to_string())?;
+    write("TIMELINE.md", "# TIMELINE\n".to_string())?;
     Ok(d)
 }
 

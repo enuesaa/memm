@@ -1,4 +1,4 @@
-//! プロジェクトの Markdown を読むためのビューアー。できる操作は、エージェントの終了だけ。ファイルには書き込まない。
+//! プロジェクトの Markdown を読むためのビューアー。できる操作は、エージェントの終了と、memm の終了だけ。ファイルには書き込まない。
 //!
 //! 安全面:
 //! - 127.0.0.1 だけで待ち受ける(同じネットワークの他人から読まれない)
@@ -7,9 +7,8 @@
 //! - 返すのはプロジェクト直下の .md だけ。ファイル名を URL で受け取らないので、外のファイルは指定できない
 //! - Markdown 内の生の HTML は文字として表示し、CSP でスクリプトと外部の読み込みを止める
 
-use crate::db::{Action, Db};
 use crate::launch::{self, Current};
-use crate::{action, frontmatter};
+use crate::{action, frontmatter, term};
 use pulldown_cmark::{Event, Options, Parser};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,6 +16,7 @@ use std::time::UNIX_EPOCH;
 use tiny_http::Method;
 
 const README: &str = "README.md";
+const TIMELINE: &str = "TIMELINE.md";
 const HTML: &str = "text/html; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
@@ -52,16 +52,19 @@ impl Reply {
     }
 }
 
-/// 見せるプロジェクトと、DB や設定から読むもの(テストで差し替える)。
+/// 見せるプロジェクトと、できる操作(テストで差し替える)。
 struct Site {
     dir: PathBuf,
     project: String,
     port: u16,
-    actions: fn() -> Vec<Action>,
     /// 進行中の会話(launch::current_talk)
     current: fn(&str) -> Option<Current>,
     /// 番号の会話を終わらせる(launch::request_stop)
     stop: fn(u32) -> bool,
+    /// この memm の番号。前に同じポートで開いた画面から、別の memm を終わらせないために確かめる
+    pid: u32,
+    /// memm を終わらせる(term::request_exit)
+    exit: fn(),
 }
 
 struct Req<'a> {
@@ -82,9 +85,10 @@ pub fn serve(dir: &Path, project: &str, port: u16) -> Result<(), String> {
                     dir: dir.to_path_buf(),
                     project: project.to_string(),
                     port: p,
-                    actions: saved_actions,
                     current: launch::current_talk,
                     stop: launch::request_stop,
+                    pid: std::process::id(),
+                    exit: term::request_exit,
                 };
                 std::thread::spawn(move || {
                     for rq in server.incoming_requests() {
@@ -92,7 +96,6 @@ pub fn serve(dir: &Path, project: &str, port: u16) -> Result<(), String> {
                     }
                 });
                 let url = format!("http://127.0.0.1:{p}/");
-                crate::ui::link("viewer", &url);
                 open_browser(&url);
                 return Ok(());
             }
@@ -149,13 +152,6 @@ fn respond(rq: tiny_http::Request, site: &Site) {
     let _ = rq.respond(resp);
 }
 
-/// 開くたびに読むので、追加した action もすぐに出る。
-fn saved_actions() -> Vec<Action> {
-    Db::open()
-        .and_then(|db| db.list_actions())
-        .unwrap_or_default()
-}
-
 impl Site {
     fn route(&self, rq: &Req) -> Reply {
         let port = self.port;
@@ -171,7 +167,9 @@ impl Site {
                 Some((_, kind, body)) => Reply::ok(kind, body.to_string()),
                 None => Reply::error(404, "not found"),
             },
-            (Method::Post, "/api/stop") if rq.origin != Some(format!("http://{host}").as_str()) => {
+            (Method::Post, "/api/stop" | "/api/exit")
+                if rq.origin != Some(format!("http://{host}").as_str()) =>
+            {
                 Reply::error(403, "forbidden")
             }
             // 古い画面から、後に始めた別の会話を終わらせないように、番号を確かめる
@@ -181,6 +179,14 @@ impl Site {
                     true => Reply::ok(TEXT, String::new()),
                     false => Reply::error(409, "not running"),
                 }
+            }
+            (Method::Post, "/api/exit") => {
+                let pid = rq.url.split_once('?').and_then(|(_, id)| id.parse().ok());
+                if pid != Some(self.pid) {
+                    return Reply::error(409, "not this memm");
+                }
+                (self.exit)();
+                Reply::ok(TEXT, String::new())
             }
             _ => Reply::error(405, "method not allowed"),
         }
@@ -224,9 +230,10 @@ impl Site {
         format!("{talk}\n{files}")
     }
 
-    /// README を上に、残りのファイルをタブにして、1ページにまとめる。
+    /// README を上に、TIMELINE を隅のボタンに、残りのファイルをタブにして、1ページにまとめる。
     fn page(&self) -> String {
         let (mut header, mut tabs, mut sections) = (String::new(), String::new(), String::new());
+        let mut timeline = String::new();
         // 読む前の状態を渡す。読んだ直後の変更も、次の確認で見つけられる
         let files = md_files(&self.dir);
         let state = html_escape(&self.state(&files));
@@ -235,11 +242,13 @@ impl Site {
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
+            if name == TIMELINE {
+                timeline = timeline_popover(&text);
+                continue;
+            }
             let (frontmatter, body) = render_markdown(&text);
             if name == README {
-                header = format!(
-                    "<header><article>{body}</article><aside>{frontmatter}</aside></header>"
-                );
+                header = format!("<article>{body}</article><aside>{frontmatter}</aside>");
                 continue;
             }
             let label = html_escape(&name[..name.len() - ".md".len()]);
@@ -265,11 +274,11 @@ impl Site {
         let title = html_escape(&self.project);
         let current = (self.current)(&self.project);
         let status = status_bar(current.as_ref());
-        let actions = action_list(&(self.actions)(), current.as_ref());
         format!(
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>{head}</head>\
-         <body data-state=\"{state}\">{status}{header}{nav}<main>{sections}</main>{actions}</body></html>"
+         <body data-state=\"{state}\">{status}<header><button class=\"exit\" data-pid=\"{}\">exit</button>{header}</header>{nav}<main>{sections}</main>{timeline}</body></html>",
+            self.pid
         )
     }
 }
@@ -291,25 +300,16 @@ fn status_bar(current: Option<&Current>) -> String {
     )
 }
 
-/// action の一覧。隅のボタンで開く。見るだけで、実行や編集はできない。
-fn action_list(actions: &[Action], current: Option<&Current>) -> String {
-    let items: String = actions
-        .iter()
-        .map(|a| {
-            let class = match current.is_some_and(|c| c.action == a.name) {
-                true => " class=\"running\"",
-                false => "",
-            };
-            let [name, description, prompt] =
-                [&action::label(&a.name), &a.description, &a.prompt].map(|s| html_escape(s));
-            format!(
-                "<div{class}><details><summary><code>{name}</code> {description}</summary><pre>{prompt}</pre></details></div>"
-            )
-        })
-        .collect();
+/// 右下の隅のボタンで開く、これまでの履歴。まだなければ、ボタンも出さない。
+fn timeline_popover(text: &str) -> String {
+    if frontmatter::first_body_line(text).is_none() {
+        return String::new();
+    }
+    let body = render_markdown(text).1;
     format!(
-        "<button class=\"corner\" popovertarget=\"actions\" title=\"actions\" aria-label=\"actions\">⚡</button>\
-         <div id=\"actions\" popover>{items}</div>"
+        "<button class=\"corner\" popovertarget=\"timeline\" title=\"timeline\" aria-label=\"timeline\">\
+         <svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3.5 2\"/></svg></button>\
+         <article id=\"timeline\" popover>{body}</article>"
     )
 }
 
@@ -374,16 +374,9 @@ mod tests {
         fs::write(d.join("NOTE.md"), "# NOTE\n<script>alert(1)</script>\n").unwrap();
         fs::write(d.join("メモ.md"), "日本語\n").unwrap();
         fs::write(d.join("ARTIFACT.md"), "# ARTIFACT\n").unwrap();
+        fs::write(d.join("TIMELINE.md"), "# TIMELINE\n").unwrap();
         fs::write(d.join("secret.txt"), "himitsu").unwrap();
         d
-    }
-
-    fn actions() -> Vec<Action> {
-        vec![Action {
-            name: "review".to_string(),
-            description: "<b>見る</b>".to_string(),
-            prompt: "1行目\n</pre><script>x</script>".to_string(),
-        }]
     }
 
     fn talk(action: &str) -> Current {
@@ -399,9 +392,10 @@ mod tests {
             dir: dir.to_path_buf(),
             project: "p".to_string(),
             port: PORT,
-            actions,
             current: |_| Some(talk("review")),
             stop: |id| id == 7,
+            pid: 9,
+            exit: || {},
         }
     }
 
@@ -457,7 +451,8 @@ mod tests {
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in {body}"));
         let order = [
             "<div id=\"status\"",
-            "<header><article><h1>p</h1>",
+            "<header><button class=\"exit\"",
+            "</button><article><h1>p</h1>",
             "<aside><pre class=\"fm\"><code>lookup: []",
             "<nav><a href=\"#NOTE.md\">NOTE</a><a href=\"#ARTIFACT.md\">ARTIFACT</a>",
             ">メモ</a></nav>",
@@ -473,11 +468,15 @@ mod tests {
     }
 
     #[test]
-    fn actions_are_listed_as_text() {
-        let d = project_dir("actions");
+    fn timeline_is_a_popover_not_a_tab() {
+        let d = project_dir("timeline");
         let body = get(&d, "/").body;
-        assert!(body.contains("<code>:review</code> &lt;b&gt;見る&lt;/b&gt;</summary>"));
-        assert!(body.contains("<pre>1行目\n&lt;/pre&gt;&lt;script&gt;x"));
+        assert!(!body.contains("#TIMELINE.md") && !body.contains("popover"));
+        fs::write(d.join("TIMELINE.md"), "# TIMELINE\n\n- 決めた <b>\n").unwrap();
+        let body = get(&d, "/").body;
+        assert!(body.contains("popover><h1>TIMELINE</h1>\n<ul>\n<li>決めた &lt;b&gt;</li>"));
+        fs::remove_file(d.join("TIMELINE.md")).unwrap();
+        assert!(!get(&d, "/").body.contains("popover"));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -492,8 +491,6 @@ mod tests {
             ..talk("review")
         };
         assert!(status_bar(Some(&stopping)).contains(" disabled>stopping…</button>"));
-        let marked = |action| action_list(&actions(), Some(&talk(action))).contains("\"running\"");
-        assert!(marked("review") && !marked("other"));
 
         let d = project_dir("stop");
         let own = Some("http://localhost:3000");
@@ -504,13 +501,20 @@ mod tests {
         assert_eq!(post(&d, "/api/stop?7", Some("https://evil.example")), 403);
         assert_eq!(post(&d, "/api/stop?7", None), 403);
         assert_eq!(get(&d, "/api/stop").status, 404);
+
+        assert!(get(&d, "/").body.contains("class=\"exit\" data-pid=\"9\""));
+        assert_eq!(post(&d, "/api/exit?9", own), 200);
+        assert_eq!(post(&d, "/api/exit?8", own), 409);
+        assert_eq!(post(&d, "/api/exit", own), 409);
+        assert_eq!(post(&d, "/api/exit?9", None), 403);
+        assert_eq!(get(&d, "/api/exit").status, 404);
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn page_without_files_or_tabs() {
         let d = project_dir("few");
-        for f in ["NOTE.md", "ARTIFACT.md", "メモ.md"] {
+        for f in ["NOTE.md", "ARTIFACT.md", "TIMELINE.md", "メモ.md"] {
             fs::remove_file(d.join(f)).unwrap();
         }
         assert!(!get(&d, "/").body.contains("<nav>"));

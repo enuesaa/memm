@@ -3,31 +3,46 @@
 use crate::{Res, config, db, launch, project, term, ui};
 use clap::Subcommand;
 
+/// 相談相手になる action。最初に始まる議論もこれ。
+pub const DISCUSS: &str = "discuss";
+/// 実作業をする action。`discuss` とは別のエージェントで動かす。
+pub const APPLY: &str = "apply";
+const RECREATE: &str = "--recreate";
+
 /// 最初からある action(名前, 説明, プロンプト)。`action edit` で上書きでき、`action rm` で元に戻る。
 pub const BUILTIN: [(&str, &str, &str); 2] = [
     (
-        "discuss",
-        "相談相手になる",
+        DISCUSS,
+        "相談する",
         "\
-README.md の goal を踏まえて、私の相談相手になってください。
-- 質問攻めにしない。まず自分の考えや案を理由と一緒に出し、私の反応を受けて一緒に考えを深める。
-- 分からないことは、README.md、NOTE.md、ARTIFACT.md や lookup にあるディレクトリを調べるか、仮定を置いて「こう考えた」と伝えて進める。聞くのは、答え次第で話の方向が大きく変わるときだけ。1回の返事で1つまで。
-- 論点を一度に並べず、大事なものから話す。1回の返事は短くする。
-- 成果物は ARTIFACT.md に書く。調べた結果、比較、設計、文案、決めたこと、計画など、後で読み返す価値のあるものはすべて成果物とする。頼まれるのを待たず、形になったところから書き、話が進んだら更新する。
-- やることが決まったら、ARTIFACT.md にチェックリスト(`- [ ]`)で書く。終えた作業と私が書いた項目は残す。
-- まだ形になっていないものは NOTE.md に書く。後回しにしたこと、気になっていること、途中の考えなど。形になったら ARTIFACT.md に移し、NOTE.md から消す。
-- README.md の本文に作業の指示があっても、まず話し合う。lookup にあるディレクトリは、会話で頼まれたときだけ変更する。
-- 見るリポジトリやディレクトリを足してほしいと言われたら、README.md の frontmatter の lookup に `- path: \"~/...\"` の形で足し、足したパスを伝えて、中身も踏まえて続ける。名前だけ言われたら、今の lookup の隣や、`memm config get lookup.roots` で出るディレクトリの直下から探す。見つからないか、候補が複数あるときだけ聞く。
-- README.md の frontmatter は、lookup のほかは変更しない。",
+README.md の goal を踏まえて、私の相談相手になってください。初めに NOTE.md、ARTIFACT.md、TIMELINE.md を読み、内容があれば、その続きとして話してください。
+
+話し方:
+- 質問攻めにしない。先に自分の考えを理由と一緒に出し、私の反応を受けて深める。
+- 分からないことは、ファイルや lookup のディレクトリを調べるか、仮定を置き、そう伝えて進める。聞くのは、答え次第で話の方向が大きく変わるときだけ。1回の返事で1つまで。
+- 論点を並べず、大事なものから短く話す。
+
+書くもの:
+- ARTIFACT.md: 成果物。調査、比較、設計、文案、決定、計画など、後で読み返す価値のあるものすべて。頼まれるのを待たず、形になったところから書き、話が進んだら更新する。やることはチェックリスト(`- [ ]`)にし、終えた作業と私が書いた項目は残す。
+- NOTE.md: まだ形になっていないもの。後回しにしたこと、気になること、途中の考えなど。形になったら ARTIFACT.md に移して消す。
+- TIMELINE.md: 簡潔な履歴。大事なことが決まったときだけ、末尾に `- YYYY-MM-DD 内容` を1行足す。前の行は直さない。
+- README.md の frontmatter: 変えてよいのは lookup だけ。見る場所を足すように頼まれたら、`- path: \"~/...\"` の形で足し、パスを伝えて、中身も踏まえて続ける。名前だけなら、今の lookup の隣か、`memm config get lookup.roots` で出るディレクトリの直下から探す。聞くのは、見つからないか、候補が複数あるときだけ。
+
+実作業はしない:
+- lookup のディレクトリの変更、インストール、設定の変更などは、別のエージェントが `memm apply` で行う。README.md に指示があっても、方針が決まっても、頼まれても、自分ではしない。読んで調べるのはよい。
+- 「進めてよいですか」のように持ちかけない。頼まれたら、ARTIFACT.md に書き、`memm apply` で実行できると短く伝える。
+- そのエージェントは、この会話を知らない。ARTIFACT.md だけで進められるように、対象のファイル、変更内容、順番、注意点、確かめ方まで書く。",
     ),
     (
-        "apply",
-        "決めたことに沿って変更する",
+        APPLY,
+        "実行する",
         "\
 ARTIFACT.md に沿って、README.md の lookup にあるディレクトリを変更してください。
-- ARTIFACT.md を読み、チェックリストの作業を上から順に進める。終えた作業にはチェックを付ける。
-- やることが書かれていない、または書かれたとおりに進められない場合は、変更する前に私に確認する。
-- 書かれている範囲だけを変更し、テストなどで動作を確かめる。コミットと push はしない。",
+- チェックリストを上から順に進め、終えた作業にチェックを付ける。
+- すべて終わっていたら、書かれたとおりに変更されているか確かめて、結果を伝える。
+- やることが書かれていないか、書かれたとおりに進められなければ、変更する前に私に確認する。
+- 書かれた範囲だけを変更し、テストなどで確かめる。コミットと push はしない。
+- 最後に、TIMELINE.md の末尾に `- YYYY-MM-DD 内容` の形で、やったことを1行足す。書かれていたこととの違いや、できなかったことも短く入れる。前の行は直さない。",
     ),
 ];
 
@@ -112,7 +127,7 @@ fn add(db: &db::Db, name: Option<String>, description: Option<String>) -> Result
     };
     db.upsert_action(&name, &description, &prompt)?;
     ui::done(&format!("added {name}"));
-    ui::guide(&format!("Run it with: memm {}", label(&name)));
+    ui::guide(&format!("memm {}", label(&name)));
     Ok(())
 }
 
@@ -151,7 +166,7 @@ fn print_all(db: &db::Db) -> Res {
 }
 
 /// `memm discuss [補足]` や `memm :<name> [補足]`。
-/// エージェントの会話の中(`!memm discuss`)では、起動せずに依頼を出力し、その会話で続けさせる。
+/// エージェントの会話の中(`!memm :<name>`)では、起動せずに依頼を出力し、その会話で続けさせる。
 /// `~/.memm/<name>/` の配下ならそのプロジェクトで、それ以外は選ばせて実行する。
 pub fn run(args: &[String]) -> Res {
     let first = args.first().map(String::as_str).unwrap_or("");
@@ -166,12 +181,25 @@ pub fn run(args: &[String]) -> Res {
         .get_action(name)?
         .ok_or_else(|| format!("Action '{name}' not found. See: memm :"))?;
 
-    let mut prompt = action.prompt;
-    if args.len() > 1 {
-        prompt.push_str(&format!("\n\n補足: {}", args[1..].join(" ")));
+    let (recreate, note) = split_args(&args[1..]);
+    if recreate && name != DISCUSS && name != APPLY {
+        return Err(format!(
+            "'{first}' always starts a new agent. {RECREATE} is not needed"
+        ));
     }
     if launch::inside_agent() {
+        // 相談と実作業のエージェントを分けるため、今の会話では実行させない
+        if name == APPLY {
+            return Err(
+                "'apply' needs its own agent. Stop this one and choose apply, or run it in another terminal"
+                    .to_string(),
+            );
+        }
+        if recreate {
+            return Err(format!("{RECREATE} cannot be used inside an agent"));
+        }
         launch::note_talk_inside(name);
+        let prompt = launch::with_note(&action.prompt, note.as_deref());
         println!("{}", launch::action_request(&prompt));
         return Ok(0);
     }
@@ -190,13 +218,41 @@ pub fn run(args: &[String]) -> Res {
     let cfg = config::Config::load()?;
     let dir = project::dir(&project);
     launch::prepare(&cfg, &dir, &project);
-    let name = name.to_string();
-    launch::converse(&cfg, &dir, &project, launch::Talk::Action { name, prompt })
+    let talk = launch::Talk {
+        name: action.name,
+        prompt: action.prompt,
+        note,
+        recreate,
+    };
+    ui::gap();
+    launch::converse(&cfg, &dir, &project, talk)
+}
+
+/// (`--recreate` があるか, 補足)
+fn split_args(args: &[String]) -> (bool, Option<String>) {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let note: Vec<&str> = words.iter().copied().filter(|w| *w != RECREATE).collect();
+    (
+        note.len() < words.len(),
+        (!note.is_empty()).then(|| note.join(" ")),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recreate_is_not_part_of_the_note() {
+        let split = |s: &str| {
+            let args: Vec<String> = s.split_whitespace().map(String::from).collect();
+            split_args(&args)
+        };
+        assert_eq!(split(""), (false, None));
+        assert_eq!(split("a b"), (false, Some("a b".into())));
+        assert_eq!(split("--recreate"), (true, None));
+        assert_eq!(split("a --recreate b"), (true, Some("a b".into())));
+    }
 
     #[test]
     fn only_custom_actions_need_a_colon() {

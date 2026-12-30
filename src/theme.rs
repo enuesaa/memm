@@ -9,8 +9,6 @@ use ratatui::style::{Color, Modifier, Style};
 pub const ACCENT: Color = Color::Rgb(0xE5, 0xC0, 0x7B);
 /// 済んだもの(作成の完了)
 pub const DONE: Color = Color::Rgb(0x98, 0xC3, 0x79);
-/// memm の進行と、開けるもの(手順の見出しの印、URL)
-pub const PROGRESS: Color = Color::Rgb(0x61, 0xAF, 0xEF);
 /// 読ませる文字(質問、案内、確定した値、選択肢)
 pub const TEXT: Color = Color::Rgb(0xF0, 0xF2, 0xF5);
 /// 補助の内容(一覧の本文、パス)。TEXT より一段暗い

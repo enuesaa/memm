@@ -99,7 +99,8 @@ struct State<'a> {
     label: Option<String>,
     page: usize,
     query: String,
-    /// 選べる行(絞り込んだ項目 + create new)の中の位置
+    /// 選べる行の中の位置。create new は一番上に見せるが、項目の後ろの番号にする。
+    /// 初めは最初の項目にいて、端で反対に回るので、↑ で create new に移れる
     cursor: usize,
     /// 項目の表示を始める位置
     offset: usize,
@@ -193,8 +194,12 @@ impl<'a> State<'a> {
 
     /// `page` 行の中にカーソルが入るように、表示を始める位置を決める。
     fn offset_for(&self, page: usize, n_filtered: usize) -> usize {
-        // create new にいるときは、すぐ上の最後の項目が見えるようにする
-        let visible = self.cursor.min(n_filtered.saturating_sub(1));
+        // create new は一番上にあるので、そこにいるときは最初の項目から見せる
+        let visible = if self.cursor < n_filtered {
+            self.cursor
+        } else {
+            0
+        };
         self.offset
             .clamp((visible + 1).saturating_sub(page), visible)
     }
@@ -263,7 +268,7 @@ impl<'a> State<'a> {
         Line::from(spans)
     }
 
-    /// 隠れている件数と選んだ件数。create new の上の空行を兼ねる。
+    /// 隠れている件数と選んだ件数。
     fn status(&self, n_filtered: usize, hidden: usize, width: usize) -> Line<'static> {
         if self.asked {
             let state = truncate_width("  none selected · space to select · ", width);
@@ -295,7 +300,8 @@ impl Prompt for State<'_> {
 
     fn height(&self) -> usize {
         let (status, query) = (1, 1);
-        self.page + self.gaps.len() + status + usize::from(self.with_create()) + query
+        let create = if self.with_create() { 2 } else { 0 }; // 下の空行を含む
+        self.page + self.gaps.len() + status + create + query
     }
 
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> Option<Option<Picked>> {
@@ -354,6 +360,9 @@ impl Prompt for State<'_> {
             + self.gaps.len()
             + usize::from(self.with_create())
             + usize::from(!self.query.is_empty());
+        // create new の下の空行は、低い端末では省いて項目を見せる
+        let spaced = self.with_create() && (height as usize) > others + 1;
+        let others = others + usize::from(spaced);
         let page = self
             .page
             .min((height as usize).saturating_sub(others))
@@ -377,10 +386,17 @@ impl Prompt for State<'_> {
         let hidden = filtered.len().saturating_sub(offset + page);
         out.push(self.status(filtered.len(), hidden, width));
         if self.with_create() {
-            out.push(Line::from(vec![
-                cursor_mark(self.cursor == filtered.len()),
-                Span::styled("+ create new", theme::bold(ACCENT)),
-            ]));
+            if spaced {
+                out.insert(0, Line::default());
+            }
+            // 一番上にあっても目立たないように、選んでいなければ暗くする
+            let selected = self.cursor == filtered.len();
+            let style = match selected {
+                true => theme::bold(ACCENT),
+                false => theme::fg(DIM),
+            };
+            let create = vec![cursor_mark(selected), Span::styled("+ create new", style)];
+            out.insert(0, Line::from(create));
         }
         if !self.query.is_empty() {
             out.push(Line::from(vec![
@@ -664,10 +680,17 @@ mod tests {
     #[test]
     fn wrapping_scrolls_to_the_other_end() {
         let it = items();
-        for mode in [CREATE, ONE] {
+        for (mode, ups) in [(CREATE, 2), (ONE, 1)] {
             let mut st = State::new(&it, mode, 2);
-            key(&mut st, KeyCode::Up);
-            assert_eq!(st.offset, 1);
+            for _ in 0..ups {
+                key(&mut st, KeyCode::Up);
+            }
+            assert_eq!((st.current(), st.offset), (Some(Picked::Item(2)), 1));
+            if mode == CREATE {
+                // 一番上にあるので、項目も最初から見せる
+                key(&mut st, KeyCode::Down);
+                assert_eq!((st.current(), st.offset), (Some(Picked::Create), 0));
+            }
             key(&mut st, KeyCode::Down);
             assert_eq!((st.cursor, st.offset), (0, 0));
         }
@@ -693,6 +716,19 @@ mod tests {
         assert_eq!(key(&mut st, KeyCode::Esc), None);
         assert_eq!(st.filtered().len(), 3);
         assert_eq!(key(&mut st, KeyCode::Esc), Some(None));
+    }
+
+    #[test]
+    fn starts_at_the_first_item_even_after_filtering() {
+        let it = items();
+        let mut st = State::new(&it, CREATE, 10);
+        assert_eq!(st.current(), Some(Picked::Item(0)));
+        key(&mut st, KeyCode::Char('m'));
+        assert_eq!(st.current(), Some(Picked::Item(2)));
+        key(&mut st, KeyCode::Backspace);
+        assert_eq!(st.current(), Some(Picked::Item(0)));
+        // プロジェクトがなければ create new
+        assert_eq!(State::new(&[], CREATE, 1).current(), Some(Picked::Create));
     }
 
     #[test]
@@ -735,14 +771,19 @@ mod tests {
         let it = items();
         let mut st = State::new(&it, CREATE, 2);
         let lines = draw(&st, 60);
-        // 項目2行 + 状態(↓ 1 more)+ create new。入力していないので入力欄はない
-        assert_eq!(lines.len(), 4);
+        // create new + 空行 + 項目2行 + 状態(↓ 1 more)。入力していないので入力欄はない
+        assert_eq!(lines.len(), 5);
         assert!(lines.len() <= st.height());
-        assert_eq!(lines[2].to_string().trim(), "↓ 1 more");
-        assert!(lines[3].to_string().contains("+ create new"));
+        assert_eq!(lines[4].to_string().trim(), "↓ 1 more");
+        assert!(lines[0].to_string().contains("+ create new"));
+        assert_eq!(lines[0].spans[1].style, theme::fg(DIM));
+        assert_eq!(lines[1].width(), 0);
+        assert!(lines[2].to_string().starts_with("❯ alpha"));
         for l in &lines {
             assert!(l.width() <= 60, "{}", l);
         }
+        key(&mut st, KeyCode::Up);
+        assert_eq!(draw(&st, 60)[0].spans[1].style, theme::bold(ACCENT));
         key(&mut st, KeyCode::Char('a'));
         assert_eq!(draw(&st, 60).len(), st.height());
     }

@@ -13,8 +13,15 @@ pub struct Config {
     map: BTreeMap<String, (String, bool)>,
 }
 
+/// 起動コマンドの中の、会話の番号(UUID)に置き換えるところ。new と resume の両方にあれば、番号で会話を選んで戻れる。
+pub const SESSION: &str = "{session}";
+
 const BUILTIN_AGENTS: [(&str, &str, &str); 3] = [
-    ("claude", "claude", "claude -c"),
+    (
+        "claude",
+        "claude --session-id {session}",
+        "claude --resume {session}",
+    ),
     ("kiro", "kiro-cli chat", "kiro-cli chat --resume"),
     ("codex", "codex", "codex resume --last"),
 ];
@@ -247,8 +254,8 @@ mod tests {
         assert_eq!(c.editor(), "web");
         assert_eq!(c.web_port(), DEFAULT_WEB_PORT);
         assert_eq!(c.agent_name(), "claude");
-        assert_eq!(c.agent_cmd("new").unwrap(), "claude");
-        assert_eq!(c.agent_cmd("resume").unwrap(), "claude -c");
+        assert_eq!(c.agent_cmd("new").unwrap(), "claude --session-id {session}");
+        assert_eq!(c.agent_cmd("resume").unwrap(), "claude --resume {session}");
         assert_eq!(c.get("editor"), Some(("web", true)));
         assert_eq!(
             Config::from_overrides(&ov(&[("web.port", "8080")])).web_port(),

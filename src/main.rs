@@ -31,10 +31,11 @@ enum Cmd {
     /// Create a new project and start the agent
     #[command(visible_alias = "n")]
     New,
-    /// Resume a project
+    /// Open a project and choose what to do next
     #[command(visible_alias = "r")]
     Resume { name: Option<String> },
     /// Remove projects (pick from the list)
+    #[command(visible_alias = "p")]
     Prune,
     /// Manage actions
     Action {
@@ -46,7 +47,8 @@ enum Cmd {
         #[command(subcommand)]
         command: Option<config::ConfigCmd>,
     },
-    /// `discuss`, `apply` or `:<action>`, with an optional note, runs an action. `:` lists actions
+    /// `discuss`, `apply` or `:<action>`, with an optional note, runs an action. `:` lists actions.
+    /// `discuss` and `apply` continue their last conversation unless `--recreate` is given
     #[command(external_subcommand)]
     External(Vec<String>),
 }
@@ -81,7 +83,14 @@ type Res = Result<i32, String>;
 fn cmd_default() -> Res {
     term::require_terminal()?;
     match ui::select(true) {
-        Some(ui::Choice::Project(name)) => resume_project(&name),
+        Some(ui::Choice::Project(name)) => {
+            // 選ばせずに、前の議論の続きを始める。ほかのことは `memm resume` か、会話を止めた後に選べる
+            let cfg = config::Config::load()?;
+            let dir = project::dir(&name);
+            launch::prepare(&cfg, &dir, &name);
+            ui::gap();
+            launch::converse(&cfg, &dir, &name, launch::discussion(false)?)
+        }
         Some(ui::Choice::Create) => cmd_new(),
         None => Ok(0),
     }
@@ -101,14 +110,14 @@ fn cmd_new() -> Res {
     ui::done(&format!("created {}", project::to_tilde(&dir)));
     launch::hear(&cfg, &dir, &name)?;
     if project::body_line(&name).is_none() {
-        ui::warn("No instruction in README.md");
         let Some(first) = ui::ask_first_prompt() else {
             return Ok(0);
         };
         project::append_body(&name, &first)?;
     }
     launch::open_editor(&cfg, &dir, &name);
-    launch::converse(&cfg, &dir, &name, launch::discussion()?)
+    ui::gap();
+    launch::converse(&cfg, &dir, &name, launch::discussion(true)?)
 }
 
 fn cmd_resume(name: Option<String>) -> Res {
@@ -130,11 +139,6 @@ fn resume_project(name: &str) -> Res {
     term::require_terminal()?;
     let dir = project::dir(name);
     let cfg = config::Config::load()?;
-    ui::step(&format!("opening {name}"));
-    match project::lookup(name) {
-        Ok(dirs) => dirs.iter().for_each(|d| ui::detail("lookup", d)),
-        Err(e) => ui::warn(&e),
-    }
     ui::gap();
     // ブラウザを開くと入力先が移るので、選び終えてから開く
     let Some(talk) = launch::choose(&cfg, &dir, name)? else {

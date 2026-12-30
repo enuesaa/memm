@@ -13,7 +13,31 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use std::io::{IsTerminal, stderr, stdin, stdout};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// ビューアーから、memm ごと終わらせるように頼まれたか
+static EXIT: AtomicBool = AtomicBool::new(false);
+
+/// memm を終わらせる。動いている対話は、キャンセルしたことになる。
+pub fn request_exit() {
+    EXIT.store(true, SeqCst);
+}
+
+pub fn exiting() -> bool {
+    EXIT.load(SeqCst)
+}
+
+/// 次の操作を待つ。終わるように頼まれたか、読めなければ None。
+fn next_event() -> Option<Event> {
+    while !exiting() {
+        if event::poll(Duration::from_millis(200)).ok()? {
+            return event::read().ok();
+        }
+    }
+    None
+}
 
 /// その場の数行に描く対話。描画とキー操作を、端末から切り離して書く(テストできるように)。
 pub trait Prompt {
@@ -52,6 +76,9 @@ pub fn plain(s: &str) -> String {
 /// 描いた行は消す。結果の1行は呼び出し側が出す。
 pub fn run<P: Prompt>(mut prompt: P) -> Option<P::Output> {
     require_terminal().ok()?;
+    if exiting() {
+        return None;
+    }
     let raw = RawMode::enable().ok()?;
     let mut term = Terminal::with_options(
         CrosstermBackend::new(stderr()),
@@ -72,7 +99,7 @@ pub fn run<P: Prompt>(mut prompt: P) -> Option<P::Output> {
         if drawn.is_err() {
             break None;
         }
-        let Ok(ev) = event::read() else { break None };
+        let Some(ev) = next_event() else { break None };
         match ev {
             Event::Paste(text) => prompt.on_paste(&text),
             Event::Key(k) if k.kind == KeyEventKind::Press => {

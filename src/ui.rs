@@ -9,7 +9,7 @@ use crate::input::{Input, parse_yes_no};
 use crate::picker;
 use crate::project;
 use crate::term::{self, emit, label_cell, truncate_width};
-use crate::theme::{self, DIM, DONE, ERROR, PROGRESS, SUB, TEXT, WARN};
+use crate::theme::{self, DIM, DONE, ERROR, SUB, TEXT, WARN};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::time::SystemTime;
@@ -28,11 +28,6 @@ fn heading(mark: Color, msg: &str) {
         span("◆ ", theme::fg(mark)),
         span(msg, theme::bold(TEXT)),
     ]));
-}
-
-/// これから始まる手順の見出し。
-pub fn step(msg: &str) {
-    heading(PROGRESS, msg);
 }
 
 /// 空行。
@@ -82,10 +77,6 @@ fn labeled(label: &str, value: &str, color: Color) {
 
 pub fn detail(label: &str, value: &str) {
     labeled(label, value, SUB);
-}
-
-pub fn link(label: &str, url: &str) {
-    labeled(label, url, PROGRESS);
 }
 
 /// 済んだ質問を1行で残す。`none` は、答えがないときに代わりに出す文字。
@@ -230,27 +221,35 @@ pub fn select_action(actions: &[db::Action]) -> Option<usize> {
 
 pub enum Next {
     Action(db::Action),
-    Resume,
-    New,
+    /// 前の相談を忘れて、新しい相談を始める
+    Recreate,
+    Renew,
 }
 
 /// プロジェクトを開いたときと、ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
-pub fn select_next(mut actions: Vec<db::Action>) -> Option<Next> {
-    let mut items = vec![
-        picker::Item::new("resume", "", "前の会話に戻る"),
-        picker::Item::new("new", "", "見に行くディレクトリと指示を見直す"),
-    ];
-    let first = items.len();
-    items.extend(
-        actions
-            .iter()
-            .map(|a| picker::Item::new(&action::label(&a.name), "", &a.description)),
-    );
-    Some(match picker::pick_one(&items, 0, &[1])? {
-        0 => Next::Resume,
-        1 => Next::New,
-        i => Next::Action(actions.swap_remove(i - first)),
-    })
+/// 相談、見直し、action、終了の順に並べる。
+pub fn select_next(actions: Vec<db::Action>) -> Option<Next> {
+    let row = |a: db::Action| {
+        let item = picker::Item::new(&action::label(&a.name), "", &a.description);
+        (item, Some(Next::Action(a)))
+    };
+    let (discuss, others): (Vec<_>, Vec<_>) =
+        actions.into_iter().partition(|a| a.name == action::DISCUSS);
+    let fixed = |name, about, next| (picker::Item::new(name, "", about), next);
+
+    let mut rows: Vec<_> = discuss.into_iter().map(row).collect();
+    rows.push(fixed(
+        "discuss --recreate",
+        "新しく相談する",
+        Some(Next::Recreate),
+    ));
+    let renew = rows.len();
+    rows.push(fixed("renew", "対象と指示を見直す", Some(Next::Renew)));
+    rows.extend(others.into_iter().map(row));
+    rows.push(fixed("exit", "", None));
+
+    let (items, mut nexts): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    nexts.swap_remove(picker::pick_one(&items, 0, &[renew])?)
 }
 
 /// 設定の一覧から、変えるものを選ばせる。

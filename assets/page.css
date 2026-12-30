@@ -43,6 +43,9 @@ body {
   font-size: 14px;
 }
 #status.live { border-color: var(--live-line); background: var(--live-bg); }
+/* memm が終わった後は、押せるものを残さない */
+body[data-state="gone"] { --bar: 0px; }
+body[data-state="gone"] :is(#status, .exit) { display: none; }
 #status:empty { display: none; }
 body:has(> #status:empty) { --bar: 0px; }
 #status p { overflow: hidden; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
@@ -60,9 +63,14 @@ header {
   grid-template-columns: minmax(0, 1fr) minmax(0, 720px) minmax(0, 1fr);
   padding: 72px 0 56px;
 }
-header article { grid-column: 2; padding: 0 24px; font-size: 18px; }
+header article { grid-column: 2; min-width: 0; padding: 0 24px; font-size: 18px; }
 header article h1 { font-size: 40px; line-height: 1.3; }
 header aside { grid-column: 3; min-width: 0; max-width: 320px; padding: 8px 16px 0 0; }
+
+/* memm ごと終わらせる。めったに使わないので、タイトルの行の左端に小さく置く。文字が変わっても幅は動かさない */
+.exit { grid-column: 1; align-self: start; width: 72px; height: 30px; margin: 11px 0 0 20px; padding: 0; border-radius: 15px; background: none; color: var(--muted); }
+.exit.asked { border-color: transparent; background: var(--live-ask); color: #fff; }
+.exit:disabled { background: none; cursor: default; }
 
 /* 残りのファイル。README を読み終えても、タブは帯の下に残る */
 nav {
@@ -125,35 +133,37 @@ pre.fm code { font-size: 12px; }
 button { border: 1px solid var(--line); background: var(--bg-nav); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
 button:hover { background: var(--line); }
 
-/* action の一覧。右下の隅のボタンで開く */
-button.corner {
-  position: fixed;
-  right: 20px;
-  bottom: 20px;
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  font-size: 18px;
-}
-#actions {
+/* これまでの履歴。毎回は見ないので、右下の隅のボタンで開く */
+.corner { position: fixed; right: 20px; bottom: 20px; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border-radius: 50%; color: var(--muted); }
+.corner:hover { color: var(--strong); }
+.corner svg { width: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#timeline {
   inset: auto 20px 76px auto;
   box-sizing: border-box;
   width: min(480px, calc(100vw - 40px));
-  max-height: 70vh;
+  max-height: 60vh;
   overflow-y: auto;
-  padding: 12px 20px;
+  padding: 16px 20px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--bg-nav);
   color: var(--text);
   font-size: 14px;
+  line-height: 1.7;
 }
-.running { margin: 0 -10px; padding: 0 10px; border-radius: 8px; background: var(--line); }
-#actions summary { padding: 6px 0; cursor: pointer; }
-#actions pre { margin: 4px 0 12px; padding: 12px 14px; font-size: 12px; white-space: pre-wrap; }
+#timeline h1 { display: none; }
+#timeline > :last-child { margin-bottom: 0; }
+/* 末尾に足していくので、新しいものを上に見せる */
+#timeline > ul { display: flex; flex-direction: column-reverse; gap: 8px; }
+#timeline > ul > li { margin: 0; }
 
 /* 右に置く幅がなければ、README の下に回す */
 @media (max-width: 1240px) {
   header { padding: 48px 0 32px; }
   header aside { grid-column: 2; max-width: none; padding: 16px 24px 0; }
+}
+
+/* 左に置く幅もなければ、タイトルの上に置く */
+@media (max-width: 920px) {
+  .exit { grid-column: 2; margin: 0 0 24px 24px; }
 }
