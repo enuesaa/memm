@@ -1,164 +1,51 @@
-// タブと文書は同じ順に並んでいる
-const tabs = [...document.querySelectorAll('nav a')];
-const docs = [...document.querySelectorAll('main > section')];
+// 一気に全部を見せないように、ARTIFACT は `##` ごとに畳む。`## 要点` だけは開いておく
+for (const head of document.querySelectorAll('[data-file="ARTIFACT.md"] > h2')) {
+  if (head.textContent.trim() === '要点') continue;
+  const details = document.createElement('details');
+  const summary = document.createElement('summary');
+  head.before(details);
+  while (details.nextSibling && (details.nextSibling === head || details.nextSibling.localName !== 'h2')) details.append(details.nextSibling);
+  summary.append(head);
+  details.prepend(summary);
+}
 
-const titleOf = (head) => {
-  const title = head.cloneNode(true);
-  for (const mark of title.querySelectorAll('.footnote-reference')) mark.remove();
-  return title.textContent.trim();
-};
-
-// `## 要点` で始まる文書は、要点だけを見せて、残りの `##` を畳む。開いたものは、再読み込みしても開いておく
-docs.forEach((doc, i) => {
-  const [first, ...rest] = doc.querySelectorAll(':scope > h2');
-  if (!first || titleOf(first) !== '要点') return;
-  const fold = (title, before, nodes) => {
-    const details = document.createElement('details');
-    const summary = document.createElement('summary');
-    const key = `open ${tabs[i]?.hash} ${title}`;
-    before.before(details);
-    summary.append(nodes[0]);
-    details.append(summary, ...nodes.slice(1));
-    details.open = sessionStorage.getItem(key) !== null;
-    details.addEventListener('toggle', () => {
-      if (details.open) sessionStorage.setItem(key, '');
-      else sessionStorage.removeItem(key);
-      follow();
-    });
-  };
-  const notes = [...doc.querySelectorAll(':scope > .footnote-definition')];
-  if (notes.length > 0) {
-    const head = document.createElement('h2');
-    head.textContent = '脚注';
-    doc.append(head, ...notes);
-    rest.push(head);
-  }
-  for (const head of rest) {
-    const nodes = [head];
-    for (let n = head.nextSibling; n && n.localName !== 'h2'; n = n.nextSibling) nodes.push(n);
-    fold(titleOf(head), head, nodes);
-  }
-});
+// 開いたものは、再読み込みしても開いておく
+for (const details of document.querySelectorAll('main details')) {
+  const key = `open ${details.dataset.file ?? ''} ${details.querySelector('h2').textContent}`;
+  details.open = sessionStorage.getItem(key) !== null;
+  details.addEventListener('toggle', () => {
+    if (details.open) sessionStorage.setItem(key, '');
+    else sessionStorage.removeItem(key);
+  });
+}
 
 // 見出しへ移る。畳まれていれば開く
-function reveal(head) {
-  const details = head.closest('details');
+function reveal(target) {
+  const details = target.closest('details');
   if (details) details.open = true;
-  head.scrollIntoView();
-}
-
-// 文書の中の見出しへのリンク。空白や記号の書き方の違いは無視する
-const plainTitle = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-document.addEventListener('click', (e) => {
-  const a = e.target.closest('main > section a[href^="#"]');
-  if (!a || a.closest('.footnote-reference') || tabs.some((t) => t.hash === a.hash)) return;
-  e.preventDefault();
-  const wanted = plainTitle(decodeURIComponent(a.getAttribute('href')));
-  const heads = [...a.closest('section').querySelectorAll('h2, h3, h4')];
-  const head = heads.find((h) => plainTitle(titleOf(h)) === wanted);
-  if (head) reveal(head);
-});
-
-// 開いている文書の見出しを、本文の左に並べる。URL の # はタブが使うので、リンクにはしない
-const toc = document.createElement('ul');
-toc.className = 'toc';
-document.querySelector('main').prepend(toc);
-let marks = [];
-
-function outline(doc) {
-  const heads = [...doc.querySelectorAll('h2, h3')];
-  marks = heads.length < 2 ? [] : heads.map((head) => {
-    const button = document.createElement('button');
-    button.textContent = titleOf(head);
-    button.addEventListener('click', () => reveal(head));
-    const item = document.createElement('li');
-    item.className = head.localName;
-    item.append(button);
-    return { head, button };
-  });
-  toc.replaceChildren(...marks.map(({ button }) => button.parentElement));
-  follow();
-}
-
-// 画面の上の方にある見出しを、読んでいる所とみなす
-function follow() {
-  const now = marks.findLast(({ head }) => head.checkVisibility() && head.getBoundingClientRect().top < 120);
-  for (const mark of marks) {
-    if (mark === now) mark.button.setAttribute('aria-current', 'true');
-    else mark.button.removeAttribute('aria-current');
-  }
-  // 目次が長いときは、目次の中だけを送る
-  const button = now?.button;
-  if (!button) return;
-  const [box, line] = [toc.getBoundingClientRect(), button.getBoundingClientRect()];
-  if (line.top < box.top || line.bottom > box.bottom) toc.scrollTop += line.top - box.top - box.height / 2;
-}
-addEventListener('scroll', follow, { passive: true });
-
-function show(index) {
-  docs.forEach((d, i) => { d.hidden = i !== index; });
-  tabs.forEach((t, i) => {
-    if (i === index) t.setAttribute('aria-current', 'page');
-    else t.removeAttribute('aria-current');
-  });
-  outline(docs[index]);
-}
-
-// 開いているタブは URL の # の後ろに持つ。再読み込みしても、同じタブに戻れる
-const indexOfHash = () => tabs.findIndex((t) => t.hash === location.hash);
-
-if (tabs.length > 0) {
-  show(Math.max(indexOfHash(), 0));
-  addEventListener('hashchange', () => {
-    const index = indexOfHash();
-    if (index < 0) return;
-    show(index);
-    // 長い文書の途中で切り替えたら、次の文書は先頭から見せる
-    if (tabs[index].parentElement.getBoundingClientRect().top <= bar.offsetHeight) docs[index].scrollIntoView();
-  });
+  target.scrollIntoView();
 }
 
 const timeline = document.querySelector('#timeline');
 
-// 文書どうしのリンク([成果物](ARTIFACT.md) など)は、タブの切り替えにする
-for (const a of document.querySelectorAll('article a, section a')) {
-  const file = (a.getAttribute('href') ?? '').replace(/^\.\//, '');
-  const tab = tabs.find((t) => t.hash === `#${file}`);
-  if (tab) a.href = tab.hash;
-  // TIMELINE はタブではなく、隅のボタンで開くもの
-  else if (timeline && file === 'TIMELINE.md') {
-    a.addEventListener('click', (e) => { e.preventDefault(); timeline.showPopover(); });
-  }
-}
-
-// 脚注は、押した番号のそばに開く。文書の末尾まで移らずに読める
-const note = document.createElement('article');
-note.className = 'note';
-note.popover = 'auto';
-document.body.append(note);
+// 文書の中の見出しや、ほかの文書([メモ](NOTE.md) など)へのリンク。見出しの空白や記号の違いは無視する
+const plainTitle = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 document.addEventListener('click', (e) => {
-  const a = e.target.closest('.footnote-reference a');
+  const a = e.target.closest('header article a, main a');
   if (!a) return;
+  const href = decodeURIComponent(a.getAttribute('href') ?? '').replace(/^\.\//, '');
+  const [file, title] = href.split('#');
+  const files = [...document.querySelectorAll('main [data-file]')];
+  const doc = file ? files.find((f) => f.dataset.file === file) : a.closest('[data-file]') ?? files[0];
+  if (timeline && file === 'TIMELINE.md') timeline.showPopover();
+  else if (title) {
+    const heads = [...(doc?.querySelectorAll('h2, h3, h4') ?? [])];
+    const head = heads.find((h) => plainTitle(h.textContent) === plainTitle(title));
+    if (head) reveal(head);
+    else if (file && !doc) return;
+  } else if (doc) reveal(doc);
+  else return;
   e.preventDefault();
-  const id = decodeURIComponent(a.getAttribute('href').slice(1));
-  const found = [...a.closest('article, section').querySelectorAll('.footnote-definition')].find((d) => d.id === id);
-  if (!found) return;
-  note.replaceChildren(...found.cloneNode(true).childNodes);
-  note.querySelector('.footnote-definition-label')?.remove();
-  note.showPopover();
-  const at = a.getBoundingClientRect();
-  const below = at.bottom + 6;
-  note.style.left = `${Math.max(12, Math.min(at.left, innerWidth - note.offsetWidth - 12))}px`;
-  note.style.top = `${below + note.offsetHeight < innerHeight ? below : at.top - note.offsetHeight - 6}px`;
-});
-addEventListener('scroll', () => note.hidePopover(), { passive: true });
-
-// 履歴が増えると、終わったときに自分でタブを閉じられない。タブの切り替えは、今の履歴を置き換える
-document.addEventListener('click', (e) => {
-  const a = e.target.closest('a');
-  if (!a || e.metaKey || e.ctrlKey || e.shiftKey || !tabs.some((t) => t.href === a.href)) return;
-  e.preventDefault();
-  location.replace(a.hash);
 });
 
 const bar = document.querySelector('#status');
@@ -227,9 +114,48 @@ for (const button of bar.querySelectorAll('.run')) {
   });
 }
 
+// スライド。`##` ごとに1枚にして、画面いっぱいに1枚ずつ見せる
+const deck = document.querySelector('.slides');
+let slideAt = Number(sessionStorage.getItem('slide') ?? 0);
+sessionStorage.removeItem('slide');
+if (deck) {
+  const slides = [...deck.querySelectorAll(':scope > h2')].map((head) => {
+    const slide = document.createElement('div');
+    for (let n = head.nextSibling; n && n.localName !== 'h2'; n = head.nextSibling) slide.append(n);
+    slide.prepend(head);
+    return slide;
+  });
+  const count = document.createElement('span');
+  const close = document.createElement('button');
+  close.textContent = '×';
+  close.ariaLabel = 'close';
+  close.addEventListener('click', () => deck.hidePopover());
+  if (slides.length > 0) deck.replaceChildren(...slides, count, close);
+  const turn = (to) => {
+    slideAt = Math.max(0, Math.min(to, slides.length - 1));
+    slides.forEach((s, i) => { s.hidden = i !== slideAt; });
+    count.textContent = `${slideAt + 1} / ${slides.length}`;
+  };
+  turn(slideAt);
+  deck.addEventListener('toggle', (e) => { if (e.newState === 'closed') turn(0); });
+  // 左の3分の1で戻り、ほかで進む
+  deck.addEventListener('click', (e) => {
+    if (e.target === close || !getSelection().isCollapsed) return;
+    turn(slideAt + (e.clientX < innerWidth / 3 ? -1 : 1));
+  });
+  addEventListener('keydown', (e) => {
+    if (!deck.matches(':popover-open') || e.metaKey || e.ctrlKey || e.altKey) return;
+    const step = { ArrowRight: 1, ArrowDown: 1, ' ': 1, Enter: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!step || (e.target === close && !e.key.startsWith('Arrow'))) return;
+    e.preventDefault();
+    turn(slideAt + step);
+  });
+}
+
 // 再読み込みの前に開いていたものを、開き直す。返事は、できるまで待つ
 const opened = document.getElementById(sessionStorage.getItem('open') ?? '');
-if (opened) {
+// 実行が終わるまでは、前のものを開かない
+if (opened && !document.querySelector(`[popovertarget="${opened.id}"]`)?.disabled) {
   sessionStorage.removeItem('open');
   opened.showPopover();
 }
@@ -237,6 +163,7 @@ if (opened) {
 function reload() {
   const open = document.querySelector(':popover-open');
   if (open?.id) sessionStorage.setItem('open', open.id);
+  if (open && open === deck) sessionStorage.setItem('slide', slideAt);
   location.reload();
 }
 

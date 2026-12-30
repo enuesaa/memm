@@ -17,7 +17,10 @@ use std::time::UNIX_EPOCH;
 use tiny_http::Method;
 
 const README: &str = "README.md";
+const ARTIFACT: &str = "ARTIFACT.md";
+const NOTE: &str = "NOTE.md";
 const TIMELINE: &str = "TIMELINE.md";
+const SLIDES: &str = "SLIDE.md";
 const HTML: &str = "text/html; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
@@ -209,7 +212,7 @@ impl Site {
 }
 
 /// プロジェクト直下の .md(通常のファイルだけ。シンボリックリンクは除く)。
-/// README, NOTE, ARTIFACT を先に、残りは名前順。
+/// README, ARTIFACT, NOTE を先に、残りは名前順。
 fn md_files(dir: &Path) -> Vec<(String, u128)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return vec![];
@@ -228,7 +231,7 @@ fn md_files(dir: &Path) -> Vec<(String, u128)> {
         })
         .collect();
     let rank = |n: &str| {
-        let order = [README, "NOTE.md", "ARTIFACT.md"];
+        let order = [README, ARTIFACT, NOTE];
         order.iter().position(|o| *o == n).unwrap_or(order.len())
     };
     files.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then(a.cmp(b)));
@@ -245,10 +248,11 @@ impl Site {
         format!("{talk}\n{files}")
     }
 
-    /// README を上に、TIMELINE を隅のボタンに、残りのファイルをタブにして、1ページにまとめる。
+    /// README を上に、TIMELINE を隅のボタンに、SLIDE を `:slide` の印に、ARTIFACT と NOTE を続けて、残りのファイルを畳んで、1ページにまとめる。
     fn page(&self) -> String {
-        let (mut header, mut tabs, mut sections) = (String::new(), String::new(), String::new());
+        let (mut header, mut files_html) = (String::new(), String::new());
         let mut timeline = String::new();
+        let mut slides = None;
         // 読む前の状態を渡す。読んだ直後の変更も、次の確認で見つけられる
         let files = md_files(&self.dir);
         let state = html_escape(&self.state(&files));
@@ -261,6 +265,13 @@ impl Site {
                 timeline = timeline_popover(&text);
                 continue;
             }
+            if name == SLIDES {
+                slides = Some(text.into_owned());
+                continue;
+            }
+            if name != README && frontmatter::first_body_line(&text).is_none() {
+                continue;
+            }
             let (frontmatter, body) = render_markdown(&text);
             if name == README {
                 let frontmatter = readme_frontmatter(&text);
@@ -270,21 +281,24 @@ impl Site {
                 continue;
             }
             let label = html_escape(&name[..name.len() - ".md".len()]);
-            // タブと同じ見出しは繰り返さない
+            // ファイル名と同じ見出しは繰り返さない
             let title = format!("<h1>{label}</h1>");
             let body = body.trim_start();
-            let body = body.strip_prefix(&title).unwrap_or(body);
-            let href = percent_encode(&name);
-            tabs.push_str(&format!("<a href=\"#{href}\">{label}</a>"));
-            sections.push_str(&format!("<section>{frontmatter}{body}</section>"));
+            let body = body.strip_prefix(&title).unwrap_or(body).trim_start();
+            let file = html_escape(&name);
+            files_html.push_str(&match name.as_str() {
+                // 見出しごとに畳むのは app.js
+                ARTIFACT => format!("<div data-file=\"{file}\">{frontmatter}{body}</div>"),
+                NOTE => format!(
+                    "<div data-file=\"{file}\"><h2>{label}</h2>{frontmatter}{body}</div>"
+                ),
+                _ => format!(
+                    "<details data-file=\"{file}\"><summary><h2>{label}</h2></summary>{frontmatter}{body}</details>"
+                ),
+            });
         }
-        let nav = if tabs.is_empty() {
-            String::new()
-        } else {
-            format!("<nav>{tabs}</nav>")
-        };
-        if header.is_empty() && tabs.is_empty() {
-            sections = "<section><p>Markdown がありません</p></section>".to_string();
+        if header.is_empty() && files_html.is_empty() {
+            files_html = "<p>Markdown がありません</p>".to_string();
         }
         let head: String = ASSETS
             .iter()
@@ -295,11 +309,15 @@ impl Site {
             .collect();
         let title = html_escape(&self.project);
         let current = (self.current)(&self.project);
-        let status = status_bar(current.as_ref(), &(self.jobs)());
+        let mut jobs = (self.jobs)();
+        for job in jobs.iter_mut().filter(|j| j.name == action::SLIDE) {
+            job.answer = slides.take();
+        }
+        let status = status_bar(current.as_ref(), &jobs);
         format!(
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>{head}</head>\
-         <body data-state=\"{state}\"><div id=\"status\"><button class=\"exit\" data-pid=\"{}\">exit</button>{status}</div>{header}{nav}<main>{sections}</main>{timeline}</body></html>",
+         <body data-state=\"{state}\"><div id=\"status\"><button class=\"exit\" data-pid=\"{}\">exit</button>{status}</div>{header}<main><section>{files_html}</section></main>{timeline}</body></html>",
             self.pid
         )
     }
@@ -353,12 +371,19 @@ fn job_buttons(current: Option<&Current>, j: &Job) -> String {
         "<button class=\"run\" data-talk=\"{id}\" data-action=\"{name}\"{disabled}>{label}</button>"
     );
     let result = j.answer.as_ref().map(|text| {
+        let body = render_markdown(text).1;
+        let article = match j.name == action::SLIDE {
+            // 1枚ずつに分けるのは app.js
+            true => format!("class=\"slides\" popover>{body}"),
+            false => format!(
+                "class=\"result\" popover>\
+                 <button class=\"copy\" data-text=\"{}\">copy</button>{body}",
+                html_escape(text)
+            ),
+        };
         format!(
             "<button class=\"mark\" popovertarget=\"result-{name}\"{disabled}>✓</button>\
-             <article id=\"result-{name}\" class=\"result\" popover>\
-             <button class=\"copy\" data-text=\"{}\">copy</button>{}</article>",
-            html_escape(text),
-            render_markdown(text).1
+             <article id=\"result-{name}\" {article}</article>"
         )
     });
     format!("<span>{run}{}</span>", result.unwrap_or_default())
@@ -404,10 +429,7 @@ fn readme_frontmatter(text: &str) -> String {
 fn render_markdown(text: &str) -> (String, String) {
     let (fm, body) = frontmatter::split(text);
     let fm = fm.map(|fm| format!("<pre class=\"fm\"><code>{}</code></pre>", html_escape(fm)));
-    let opts = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES;
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(body, opts).map(|ev| match ev {
         Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
         e => e,
@@ -432,18 +454,6 @@ fn html_escape(s: &str) -> String {
     o
 }
 
-fn percent_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,7 +473,7 @@ mod tests {
         .unwrap();
         fs::write(d.join("NOTE.md"), "# NOTE\n<script>alert(1)</script>\n").unwrap();
         fs::write(d.join("メモ.md"), "日本語\n").unwrap();
-        fs::write(d.join("ARTIFACT.md"), "# ARTIFACT\n").unwrap();
+        fs::write(d.join("ARTIFACT.md"), "# ARTIFACT\n\n成果\n").unwrap();
         fs::write(d.join("TIMELINE.md"), "# TIMELINE\n").unwrap();
         fs::write(d.join("secret.txt"), "himitsu").unwrap();
         d
@@ -544,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn readme_is_on_top_and_the_rest_are_tabs() {
+    fn artifact_and_note_are_open_and_the_rest_are_folded() {
         let d = project_dir("page");
         let body = get(&d, "/").body;
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in {body}"));
@@ -552,16 +562,18 @@ mod tests {
             "<div id=\"status\"><button class=\"exit\"",
             "<header><article><h1>p</h1>",
             "<aside><pre class=\"fm\"><code>lookup: []",
-            "<nav><a href=\"#NOTE.md\">NOTE</a><a href=\"#ARTIFACT.md\">ARTIFACT</a>",
-            ">メモ</a></nav>",
-            "<section><p>日本語</p>",
+            "<main><section><div data-file=\"ARTIFACT.md\"><p>成果",
+            "<div data-file=\"NOTE.md\"><h2>NOTE</h2>",
+            "<details data-file=\"メモ.md\"><summary><h2>メモ</h2></summary>",
         ];
         assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])));
         assert!(!body.contains("<h1>NOTE</h1>") && !body.contains("<h1>ARTIFACT</h1>"));
-        assert!(!body.contains("#README.md"));
         assert!(!body.contains("himitsu"));
         let state = html_escape(&get(&d, "/api/state").body);
         assert!(body.contains(&format!("data-state=\"{state}\"")));
+        // 見出しだけのファイルは出さない
+        fs::write(d.join("NOTE.md"), "# NOTE\n").unwrap();
+        assert!(!get(&d, "/").body.contains("NOTE.md\">"));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -611,6 +623,13 @@ mod tests {
         assert!(done.contains("popovertarget=\"result-refine\">✓</button>"));
         assert!(done.contains("<strong>a</strong>"));
         assert!(done.contains("data-text=\"- **a**\">copy</button>"));
+        let slide = Job {
+            name: "slide".into(),
+            answer: Some("## a\n".into()),
+        };
+        let slides = status_bar(Some(&talk("discuss")), &[slide]);
+        assert!(slides.contains("id=\"result-slide\" class=\"slides\" popover><h2>a</h2>"));
+        assert!(!slides.contains("copy"));
     }
 
     #[test]
@@ -648,12 +667,12 @@ mod tests {
     }
 
     #[test]
-    fn page_without_files_or_tabs() {
+    fn page_without_files() {
         let d = project_dir("few");
         for f in ["NOTE.md", "ARTIFACT.md", "TIMELINE.md", "メモ.md"] {
             fs::remove_file(d.join(f)).unwrap();
         }
-        assert!(!get(&d, "/").body.contains("<nav>"));
+        assert!(!get(&d, "/").body.contains("<details"));
         fs::remove_file(d.join("README.md")).unwrap();
         assert!(get(&d, "/").body.contains("Markdown がありません"));
         let _ = fs::remove_dir_all(&d);
@@ -721,15 +740,6 @@ mod tests {
     }
 
     #[test]
-    fn footnotes_are_rendered() {
-        // app.js がこの形を前提にしている
-        let body = render_markdown("本文[^a]\n\n[^a]: 補足\n").1;
-        assert!(body.contains("<sup class=\"footnote-reference\"><a href=\"#a\">1</a></sup>"));
-        assert!(body.contains("<div class=\"footnote-definition\" id=\"a\">"));
-        assert!(body.contains("<sup class=\"footnote-definition-label\">1</sup>"));
-    }
-
-    #[test]
     fn state_changes_when_files_change() {
         let d = project_dir("state");
         let before = get(&d, "/api/state").body;
@@ -742,7 +752,6 @@ mod tests {
 
     #[test]
     fn escaping_helpers() {
-        assert_eq!(percent_encode("メ a/b.md"), "%E3%83%A1%20a%2Fb.md");
         assert_eq!(
             html_escape("<a href=\"x\">&'"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
