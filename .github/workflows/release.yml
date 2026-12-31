@@ -1,0 +1,63 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      matrix:
+        platform:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: macos-15
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    env:
+      ARCHIVE_NAME: memm-${{ github.ref_name }}-${{ matrix.platform.target }}
+    steps:
+      - uses: actions/checkout@v7
+      # for sqlite
+      - if: matrix.platform.os == 'ubuntu-24.04'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform.target }}
+
+      - run: cargo install --path . --root dist --locked --target ${{ matrix.platform.target }}
+      - run: tar -czf ${{ env.ARCHIVE_NAME }}.tar.gz -C dist/bin memm
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ env.ARCHIVE_NAME }}
+          path: ${{ env.ARCHIVE_NAME }}.tar.gz
+
+  release:
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          pattern: release-*
+          path: dist
+
+      - run: shasum -a 256 *.tar.gz > checksums.txt
+        working-directory: dist
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          body: |
+            # memm ${{ github.ref_name }}
+            ## Installation
+            ```bash
+            cargo install --git https://github.com/enuesaa/memm --tag ${{ github.ref_name }}
+            ```
+          files: dist/*

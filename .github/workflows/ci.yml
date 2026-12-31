@@ -8,11 +8,6 @@ on:
 permissions:
   contents: read
 
-# 同じブランチに続けて push したら、古い方は止める
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -26,3 +21,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  real:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: cargo install --path . --locked
+      - run: memm --help
