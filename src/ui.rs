@@ -175,9 +175,9 @@ pub enum Next {
     Recreate,
 }
 
-/// プロジェクトを開いたときと、ビューアーから会話を止めた後に、次にすることを選ばせる。None は終了。
+/// プロジェクトを開いたときと、会話を止めた後に、次にすることを選ばせる。None は終了。
 /// 相談、`:` の付く action、そのほかの3つに分けて並べる。
-pub fn select_next() -> Option<Next> {
+pub fn select_next(stage: &mut impl term::Stage) -> Option<Next> {
     let row = |a: Action| {
         let item = picker::Item::new(&action::label(a.name), "", a.description);
         (item, Some(Next::Action(a)))
@@ -206,7 +206,7 @@ pub fn select_next() -> Option<Next> {
     }
 
     let (items, mut nexts): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-    nexts.swap_remove(picker::pick_one(&items, 0, &[second, third])?)
+    nexts.swap_remove(picker::pick_one(stage, &items, 0, &[second, third])?)
 }
 
 /// 設定の一覧から、変えるものを選ばせる。
@@ -218,21 +218,20 @@ pub fn select_setting(cfg: &Config, cursor: usize) -> Option<usize> {
             picker::Item::new(key, if is_default { "default" } else { "" }, value)
         })
         .collect();
-    picker::pick_one(&items, cursor, &[])
+    picker::pick_one(&mut term::Inline, &items, cursor, &[])
 }
 
 pub fn select_agent(names: &[String], current: &str) -> Option<String> {
     let items: Vec<picker::Item> = names.iter().map(|n| picker::Item::new(n, "", "")).collect();
     let cursor = names.iter().position(|n| n == current).unwrap_or(0);
-    picker::pick_one(&items, cursor, &[]).map(|i| names[i].clone())
+    picker::pick_one(&mut term::Inline, &items, cursor, &[]).map(|i| names[i].clone())
 }
 
 /// 設定の値を直させる。空は、既定値に戻すこと。
 pub fn ask_setting(key: &str, current: &str) -> Option<String> {
-    let checked = key.to_string();
-    let input = Input::new(key, "empty to reset to default", move |v| match v.trim() {
+    let input = Input::new(key, "empty to reset to default", |v| match v.trim() {
         "" => Ok(()),
-        v => config::validate_value(&checked, v),
+        v => config::validate_value(v),
     });
     term::run(input.with_value(current)).map(|v| v.trim().to_string())
 }

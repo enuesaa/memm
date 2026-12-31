@@ -18,6 +18,8 @@ pub const DIM: Color = Color::Rgb(0x7F, 0x84, 0x8E);
 /// 警告。ACCENT と見分けられるように橙に寄せる
 pub const WARN: Color = Color::Rgb(0xD1, 0x9A, 0x66);
 pub const ERROR: Color = Color::Rgb(0xE0, 0x6C, 0x75);
+/// コードの背景
+pub const CODE_BG: Color = Color::Rgb(0x2C, 0x31, 0x3A);
 
 pub fn fg(color: Color) -> Style {
     Style::new().fg(color)

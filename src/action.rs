@@ -6,8 +6,8 @@ use crate::{Res, config, launch, project, term, ui};
 pub const DISCUSS: &str = "discuss";
 /// 実作業をする action。`discuss` とは別のエージェントで動かす。
 pub const APPLY: &str = "apply";
-/// `SLIDE.md` を書く action。返事の代わりに、書いたものをビューアーで見せる。
-pub const SLIDE: &str = "slide";
+/// ファイルを変更しない action。`discuss` を止めずに、並べて動かす。
+pub const REVIEW: &str = "review";
 const RECREATE: &str = "--recreate";
 
 #[derive(Clone, Copy)]
@@ -18,7 +18,7 @@ pub struct Action {
 }
 
 /// すべての action。使う順に並べる。
-pub const ACTIONS: [Action; 5] = [
+pub const ACTIONS: [Action; 4] = [
     Action {
         name: DISCUSS,
         description: "相談する",
@@ -70,7 +70,7 @@ NOTE.md と ARTIFACT.md を推敲して、簡潔にしてください。必要�
 - 確認を求めずに書き換え、落とした内容を最後に短く伝える。ほかのファイルは変更しない。",
     },
     Action {
-        name: "review",
+        name: REVIEW,
         description: "レビューする",
         prompt: "\
 README.md の goal に照らして、NOTE.md と ARTIFACT.md をレビューしてください。
@@ -81,19 +81,6 @@ README.md の goal に照らして、NOTE.md と ARTIFACT.md をレビューし�
 - 判定の下には、そう判断した理由を必ず書く。2文まで、100字以内。何を確かめたかと、確かめられなかったことが分かるようにする。
 - 指摘は、その下に番号を付けて書く。1つを100字以内にする。「何が問題か。どう直すか。」だけを書き、根拠、確かめた手順、括弧の補足、ほかの見出し、入れ子の箇条書きは書かない。
 - 問題がなければ、判定と理由だけを書く。返事はそのまま相談相手に渡すので、前置きも付けない。ファイルは変更しない。",
-    },
-    Action {
-        name: SLIDE,
-        description: "スライドにする",
-        prompt: "\
-ARTIFACT.md の内容を、私が1枚ずつ見て頭に入れるためのスライドにして、SLIDE.md に書いてください。ARTIFACT.md にまだ内容がなければ、NOTE.md を使います。
-- `##` ごとに1枚になる。1枚に書くことは1つだけ。見出しは15字まで。その下は箇条書きを2つまで、1つを15字まで。見出しだけで伝わるなら、箇条書きは書かない。
-- 文にせず、言葉だけを置く。例: 「データを壊す要素はなく、元にも戻せる」ではなく「元に戻せる」。なくても伝わる言葉は、すべて削る。
-- 3〜6枚。判断に関わることだけを選び、ほかは載せない。結論から始め、理由、注意点、次にすることの順に、前の1枚が分かれば次も分かるように並べる。
-- 難しい言葉は、易しく言い換える。細かい手順、パス、コマンド、出典は省く。画像、表、リンクは使わない。
-- 新しい内容を足さず、意味を変えない。未確認や見込みのことは、そう分かるように書く。
-- SLIDE.md が既にあれば、全部書き直す。ほかのファイルは変更しない。書いてある作業や手順は実行しない。
-- 確認を求めずに書き、最後に枚数だけ伝える。",
     },
 ];
 

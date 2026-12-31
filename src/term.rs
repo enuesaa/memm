@@ -2,7 +2,7 @@
 
 use crate::theme::{self, TEXT};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{CrosstermBackend, IntoCrossterm};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
@@ -13,31 +13,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use std::io::{IsTerminal, stderr, stdin, stdout};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::time::Duration;
+use std::sync::Mutex;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-/// ビューアーから、memm ごと終わらせるように頼まれたか
-static EXIT: AtomicBool = AtomicBool::new(false);
-
-/// memm を終わらせる。動いている対話は、キャンセルしたことになる。
-pub fn request_exit() {
-    EXIT.store(true, SeqCst);
-}
-
-pub fn exiting() -> bool {
-    EXIT.load(SeqCst)
-}
-
-/// 次の操作を待つ。終わるように頼まれたか、読めなければ None。
-fn next_event() -> Option<Event> {
-    while !exiting() {
-        if event::poll(Duration::from_millis(200)).ok()? {
-            return event::read().ok();
-        }
-    }
-    None
-}
 
 /// その場の数行に描く対話。描画とキー操作を、端末から切り離して書く(テストできるように)。
 pub trait Prompt {
@@ -72,13 +49,47 @@ pub fn plain(s: &str) -> String {
         .collect()
 }
 
+/// 対話を出す場所。
+pub trait Stage {
+    fn ask<P: Prompt>(&mut self, prompt: P) -> Option<P::Output>;
+}
+
+/// カーソルのある行から、その場に出す。
+pub struct Inline;
+
+impl Stage for Inline {
+    fn ask<P: Prompt>(&mut self, prompt: P) -> Option<P::Output> {
+        run(prompt)
+    }
+}
+
+/// 全画面の表示を閉じた後に出すもの。(内容, 標準エラーか)。全画面でなければ None
+static HELD: Mutex<Option<Vec<(String, bool)>>> = Mutex::new(None);
+
+/// 全画面の間は、出力を溜める。閉じたら出す。
+pub fn hold(on: bool) {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = std::mem::replace(&mut *held, on.then(Vec::new));
+    drop(held);
+    for (text, to_stderr) in waiting.into_iter().flatten() {
+        say(text, to_stderr);
+    }
+}
+
+/// 1行以上を出す。
+pub fn say(text: String, to_stderr: bool) {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    match &mut *held {
+        Some(held) => held.push((text, to_stderr)),
+        None if to_stderr => eprintln!("{text}"),
+        None => println!("{text}"),
+    }
+}
+
 /// 対話を最後まで動かす。キャンセルか、端末でない場合は None。
 /// 描いた行は消す。結果の1行は呼び出し側が出す。
 pub fn run<P: Prompt>(mut prompt: P) -> Option<P::Output> {
     require_terminal().ok()?;
-    if exiting() {
-        return None;
-    }
     let raw = RawMode::enable().ok()?;
     let mut term = Terminal::with_options(
         CrosstermBackend::new(stderr()),
@@ -88,9 +99,11 @@ pub fn run<P: Prompt>(mut prompt: P) -> Option<P::Output> {
     )
     .ok()?;
 
+    let mut top = None;
     let result = loop {
         let drawn = term.draw(|f| {
             let area = f.area();
+            top = Some(area.as_position());
             f.render_widget(Paragraph::new(prompt.lines(area.width, area.height)), area);
             if let Some((x, y)) = prompt.cursor(area.width) {
                 f.set_cursor_position((area.x + x, area.y + y));
@@ -99,7 +112,7 @@ pub fn run<P: Prompt>(mut prompt: P) -> Option<P::Output> {
         if drawn.is_err() {
             break None;
         }
-        let Some(ev) = next_event() else { break None };
+        let Ok(ev) = event::read() else { break None };
         match ev {
             Event::Paste(text) => prompt.on_paste(&text),
             Event::Key(k) if k.kind == KeyEventKind::Press => {
@@ -112,6 +125,10 @@ pub fn run<P: Prompt>(mut prompt: P) -> Option<P::Output> {
     };
 
     let _ = term.clear();
+    // 続きの出力を、消した行の頭から始める
+    if let Some(at) = top {
+        let _ = term.set_cursor_position(at);
+    }
     let _ = term.show_cursor();
     drop(raw);
     result
@@ -139,21 +156,21 @@ impl Drop for RawMode {
 /// 標準エラーに出す。端末でなければ色を付けない。
 pub fn emit(line: Line) {
     if !stderr().is_terminal() {
-        eprintln!("{}", plain(&line.to_string()));
+        say(plain(&line.to_string()), true);
         return;
     }
     let mut out = String::new();
     for span in &line.spans {
         let mut s = plain(&span.content).stylize();
         if let Some(c) = span.style.fg {
-            s = s.with(c.into());
+            s = s.with(c.into_crossterm());
         }
         if span.style.add_modifier.contains(Modifier::BOLD) {
             s = s.bold();
         }
         out.push_str(&s.to_string());
     }
-    eprintln!("{out}");
+    say(out, true);
 }
 
 /// エージェントを起動する前の端末の状態。

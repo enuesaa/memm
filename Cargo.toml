@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-ratatui = "0.29"
+ratatui = "0.30"
 ctrlc = "3"
 nix = { version = "0.32", features = ["signal", "term"] }
 dirs = "6"
@@ -13,6 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
 unicode-width = "0.2"
-tiny_http = "0.12"
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+portable-pty = "0.9"
+vt100 = "0.16"
+pulldown-cmark = { version = "0.13", default-features = false }
 serde_json = "1.0.157"

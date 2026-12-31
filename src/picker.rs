@@ -1,6 +1,6 @@
 //! 一覧から選ばせる。1つ選ぶ、複数選ぶ、の両方をここで扱う。
 
-use crate::term::{self, Prompt, pad, plain, truncate_width};
+use crate::term::{self, Prompt, Stage, pad, plain, truncate_width};
 use crate::theme::{self, ACCENT, DIM, SUB, TEXT, WARN};
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::style::Style;
@@ -64,12 +64,17 @@ pub fn pick(items: &[Item], with_create: bool) -> Option<Picked> {
 
 /// 1つ選ばせる。カーソルは `cursor` 番目から始める。
 /// `gaps` は、上に空行を入れる項目の番号。
-pub fn pick_one(items: &[Item], cursor: usize, gaps: &[usize]) -> Option<usize> {
+pub fn pick_one(
+    stage: &mut impl Stage,
+    items: &[Item],
+    cursor: usize,
+    gaps: &[usize],
+) -> Option<usize> {
     let mode = Mode::One { with_create: false };
     let mut st = State::new(items, mode, page_for(items));
     st.cursor = cursor;
     st.gaps = gaps.to_vec();
-    match term::run(st)? {
+    match stage.ask(st)? {
         Picked::Item(i) => Some(i),
         _ => None,
     }

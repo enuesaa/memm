@@ -1,16 +1,14 @@
 use crate::action::{self, APPLY, DISCUSS};
 use crate::config::{Config, SESSION};
 use crate::db::{Db, Session};
-use crate::{project, term, ui, web};
+use crate::pane::{Ended, View};
+use crate::{project, term, ui};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// エージェントに渡す環境変数。値はプロジェクト名。
@@ -50,7 +48,8 @@ pub fn check(cfg: &Config) -> Result<(), String> {
 }
 
 /// 聞き取り用のエージェントを新規セッションで起動する。README に書き終えたら終了させる。
-pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<(), String> {
+/// memm ごと終わらせるように頼まれたら false。
+pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<bool, String> {
     let cmdline = cfg.agent_cmd("new")?;
     let prompt = format!(
         "{HEARING_PROMPT}\n{HEARING_FIRST}\n\n今の README.md の frontmatter:\n{}",
@@ -70,19 +69,39 @@ pub fn hear(cfg: &Config, dir: &Path, project: &str) -> Result<(), String> {
     // 番号で戻れないエージェントが、聞き取りの会話を続きとみなさないようにする
     record_talk(project, "");
     let cmdline = cmdline.replace(SESSION, &new_session_id()?);
-    converse_once(command(&cmdline, Some(&prompt), dir, project)?, written)?;
-    Ok(())
+    let cmd = command(&cmdline, Some(&prompt), dir, project)?;
+    let ended = converse_once(&mut open_view(cfg, dir, project)?, cmd, None, written)?;
+    Ok(!matches!(ended, Ended::Quit))
 }
 
-enum Ended {
-    /// エージェントが自分で終わった(利用者が終了させた)
-    Exited(ExitStatus),
-    /// `stop` が true になったので、memm が終わらせた
-    Stopped,
+/// memm の画面を開く。ほかのエディターで見るときと、端末でないときは、エージェントに端末をそのまま渡す。
+fn open_view(cfg: &Config, dir: &Path, project: &str) -> Result<Option<View>, String> {
+    if cfg.editor().is_some() || term::require_terminal().is_err() {
+        return Ok(None);
+    }
+    let review = action::find(action::REVIEW).expect("ACTIONS にある");
+    let beside = match chosen(review).quiet(cfg, dir, project) {
+        Some(cmd) => {
+            let mut cmd = cmd?;
+            let path = answer_path(action::REVIEW)?;
+            cmd.env(ANSWER_ENV, &path);
+            Some((cmd, path))
+        }
+        None => None,
+    };
+    View::open(dir, project, beside).map(Some)
 }
 
-/// エージェントを動かし、終わるか、`stop` が true になるまで待つ。
-fn converse_once(mut cmd: Command, mut stop: impl FnMut() -> bool) -> Result<Ended, String> {
+/// エージェントを動かし、終わるか、`stop` が true になるまで待つ。`talk` は action の名前。
+fn converse_once(
+    view: &mut Option<View>,
+    mut cmd: Command,
+    talk: Option<&str>,
+    mut stop: impl FnMut() -> bool,
+) -> Result<Ended, String> {
+    if let Some(view) = view {
+        return view.run(&cmd, talk, stop);
+    }
     let prog = cmd.get_program().to_string_lossy().into_owned();
     let failed = |e: std::io::Error| format!("Failed to run '{prog}': {e}");
     let screen = term::Screen::save();
@@ -95,17 +114,17 @@ fn converse_once(mut cmd: Command, mut stop: impl FnMut() -> bool) -> Result<End
     };
     let ended = loop {
         if let Some(status) = child.try_wait().map_err(failed)? {
-            break Ended::Exited(status);
+            break Ended::Exited(status.code().unwrap_or(1));
         }
-        if stop() || term::exiting() {
+        if stop() {
             if terminate(&mut child).map_err(failed)? {
                 term::Screen::reset_modes();
             }
-            break Ended::Stopped;
+            break Ended::Finished;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    screen.restore(matches!(ended, Ended::Stopped));
+    screen.restore(matches!(ended, Ended::Finished));
     Ok(ended)
 }
 
@@ -156,13 +175,11 @@ pub fn prepare(cfg: &Config, dir: &Path, project: &str) {
     open_editor(cfg, dir, project);
 }
 
-/// `editor` が `web` なら内蔵のビューアー、それ以外はそのコマンドで開く。失敗しても続ける。
+/// `editor` にコマンドがあれば、それで開く。失敗しても続ける。
 pub fn open_editor(cfg: &Config, dir: &Path, project: &str) {
-    let opened = match cfg.editor() {
-        "web" => web::serve(dir, project, cfg.web_port()),
-        editor => run(&format!("{editor} ."), None, dir, project).map(|_| ()),
-    };
-    if let Err(e) = opened {
+    if let Some(editor) = cfg.editor()
+        && let Err(e) = run(&format!("{editor} ."), None, dir, project)
+    {
         ui::warn(&e);
     }
 }
@@ -281,92 +298,10 @@ fn continuation(
     (same && message.is_none() && !resume.contains(SESSION)).then(|| (resume.to_string(), None))
 }
 
-/// 動いている会話の番号。動いていなければ 0
-static RUNNING: AtomicU32 = AtomicU32::new(0);
-/// ビューアーから、終わらせるように頼まれた会話の番号
-static STOP: AtomicU32 = AtomicU32::new(0);
-
-/// 進行中の会話。ビューアーに出す。
-pub struct Current {
-    pub id: u32,
-    pub action: String,
-    /// 終わるのを待っている
-    pub stopping: bool,
-}
-
-/// `id` の会話を終わらせる。もう動いていなければ false。
-pub fn request_stop(id: u32) -> bool {
-    let running = id != 0 && RUNNING.load(SeqCst) == id;
-    if running {
-        STOP.store(id, SeqCst);
-    }
-    running
-}
-
-/// 進行中の会話。動いていなければ None。
-pub fn current_talk(project: &str) -> Option<Current> {
-    let id = RUNNING.load(SeqCst);
-    if id == 0 {
-        return None;
-    }
-    let last = Db::open().and_then(|db| db.last_talk(project));
-    let action = last.ok().flatten().filter(|name| !name.is_empty());
-    Some(Current {
-        id,
-        action: action.unwrap_or_else(|| DISCUSS.to_string()),
-        stopping: STOP.load(SeqCst) == id,
-    })
-}
-
-fn record_talk(project: &str, action: &str) {
+pub fn record_talk(project: &str, action: &str) {
     if let Err(e) = Db::open().and_then(|db| db.set_last_talk(project, action)) {
         ui::warn(&e);
     }
-}
-
-/// ビューアーから実行できる action。
-pub struct Job {
-    pub name: String,
-    /// 前に実行したときの返事。まだなければ None
-    pub answer: Option<String>,
-}
-
-static RESULTS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
-/// ビューアーから、会話を終わらせた後に実行するように頼まれた action
-static NEXT: Mutex<Option<String>> = Mutex::new(None);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// ビューアーから実行できる action。会話をするものは出さない。
-pub fn list_jobs() -> Vec<Job> {
-    if !Config::load().is_ok_and(|cfg| cfg.agent_cmd("run").is_ok()) {
-        return vec![];
-    }
-    let results = lock(&RESULTS);
-    let names = action::ACTIONS.into_iter().map(|a| a.name);
-    names
-        .filter(|name| !action::is_command(name))
-        .map(|name| Job {
-            answer: results.get(name).cloned(),
-            name: name.to_string(),
-        })
-        .collect()
-}
-
-/// `id` の会話を終わらせて、action を実行させる。できなければ false。
-pub fn request_run(id: u32, name: &str) -> bool {
-    if !list_jobs().iter().any(|j| j.name == name) {
-        return false;
-    }
-    let mut next = lock(&NEXT);
-    if !request_stop(id) {
-        return false;
-    }
-    lock(&RESULTS).remove(name);
-    *next = Some(name.to_string());
-    true
 }
 
 /// 返事が終わったら ANSWER_ENV のファイルに書かせる、Claude Code のフック。利用者の設定には足されるだけ。
@@ -374,32 +309,36 @@ const ANSWER_HOOK: &str =
     r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"cat > \"$MEMM_ANSWER\""}]}]}}"#;
 const ANSWER_ENV: &str = "MEMM_ANSWER";
 
-/// 任せて、返事が終わったら閉じる。返事は控えて、ビューアーに出す。
+/// 返事を書かせるファイル。同時に動かすものは、`tag` で分ける。
+fn answer_path(tag: &str) -> Result<PathBuf, String> {
+    let name = format!(".answer-{}-{tag}", std::process::id());
+    Ok(project::ensure_base_dir()?.join(name))
+}
+
+/// 任せて、返事が終わったら閉じる。返事は、相談に戻るなら画面で見せ、そうでなければ端末に出す。
 /// 利用者が途中で終了させたら、返事はないままにする。
-fn run_quiet(
-    mut cmd: Command,
-    talk: &Talk,
-    show: bool,
-    stop: impl Fn() -> bool,
-) -> Result<Ended, String> {
-    let path = project::ensure_base_dir()?.join(format!(".answer-{}", std::process::id()));
+fn run_quiet(view: &mut Option<View>, mut cmd: Command, talk: &Talk) -> Result<Ended, String> {
+    let path = answer_path("run")?;
     let _ = std::fs::remove_file(&path);
     cmd.env(ANSWER_ENV, &path);
     let mut answer = None;
-    let ended = converse_once(cmd, || {
-        answer = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| parse_answer(&text));
-        answer.is_some() || stop()
+    let ended = converse_once(view, cmd, Some(&talk.name), || {
+        answer = read_answer(&path);
+        answer.is_some()
     });
     let _ = std::fs::remove_file(&path);
     if let Some(answer) = answer {
-        if show {
-            println!("{answer}");
+        match view {
+            Some(view) if talk.back => view.answer(&talk.name, answer),
+            _ => term::say(answer, false),
         }
-        lock(&RESULTS).insert(talk.name.clone(), answer);
     }
     ended
+}
+
+/// 返事が終わっていれば、その内容。
+pub fn read_answer(path: &Path) -> Option<String> {
+    parse_answer(&std::fs::read_to_string(path).ok()?)
 }
 
 /// フックが書いた返事。書いている途中か、裏の作業が残っていて返事が続くなら None。
@@ -413,28 +352,32 @@ fn parse_answer(text: &str) -> Option<String> {
 }
 
 /// 会話を始める。利用者が終了させたら、その終了コードを返す。
-/// ビューアーから会話だけを止められたときは、次の会話を選ばせて続ける。
+/// 画面の操作で会話だけを止められたときは、次の会話を選ばせて続ける。
 /// やり取りをしない action は、終わっても止められても、`discuss` に戻る。
 /// 一覧の前の空行は、二重にならないように、呼び出す前に入れておく。
 pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<i32, String> {
+    let mut view = open_view(cfg, dir, project)?;
     let mut talk = first;
     loop {
-        let ended = run_talk(cfg, dir, project, &talk)?;
-        if term::exiting() {
-            return Ok(0);
-        }
-        let asked = lock(&NEXT).take();
-        let asked = asked.and_then(|name| action::find(&name));
-        talk = match ended {
-            Ended::Stopped if let Some(action) = asked => chosen(action),
+        talk = match run_talk(&mut view, cfg, dir, project, &talk)? {
+            Ended::Quit => return Ok(0),
+            Ended::Stopped(Some(action)) => chosen(action),
             _ if talk.back => discussion(false),
             // 返事が終わったので閉じた
-            Ended::Stopped if !action::is_command(&talk.name) => return Ok(0),
-            Ended::Exited(status) => return Ok(status.code().unwrap_or(1)),
-            Ended::Stopped => match choose() {
-                Some(next) if !term::exiting() => next,
-                _ => return Ok(0),
-            },
+            Ended::Finished | Ended::Stopped(None) if !action::is_command(&talk.name) => {
+                return Ok(0);
+            }
+            Ended::Exited(code) => return Ok(code),
+            Ended::Finished | Ended::Stopped(None) => {
+                let next = match &mut view {
+                    Some(view) => choose(view),
+                    None => choose(&mut term::Inline),
+                };
+                match next {
+                    Some(next) => next,
+                    None => return Ok(0),
+                }
+            }
         };
         if let Err(e) = project::refresh_frontmatter(project) {
             ui::warn(&e);
@@ -443,15 +386,15 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
 }
 
 /// 次の会話を選ばせる。None は終了。
-pub fn choose() -> Option<Talk> {
-    match ui::select_next() {
+pub fn choose(stage: &mut impl term::Stage) -> Option<Talk> {
+    match ui::select_next(stage) {
         None => None,
         Some(ui::Next::Recreate) => Some(discussion(true)),
         Some(ui::Next::Action(action)) => Some(chosen(action)),
     }
 }
 
-/// 一覧やビューアーで選んだ action。
+/// 一覧や画面の上端で選んだ action。
 fn chosen(action: action::Action) -> Talk {
     Talk {
         back: !action::is_command(action.name),
@@ -462,27 +405,18 @@ fn chosen(action: action::Action) -> Talk {
     }
 }
 
-fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ended, String> {
-    static LAST: AtomicU32 = AtomicU32::new(0);
-    let run = |cmd: Command, quiet: bool| {
-        let id = LAST.fetch_add(1, SeqCst) + 1;
-        RUNNING.store(id, SeqCst);
-        let stop = || STOP.load(SeqCst) == id;
-        let ended = match quiet {
-            true => {
-                // ビューアーで読めなければ、端末に出す
-                let show = !talk.back || cfg.editor() != "web";
-                run_quiet(cmd, talk, show, stop)
-            }
-            false => converse_once(cmd, stop),
-        };
-        RUNNING.store(0, SeqCst);
-        ended
-    };
+fn run_talk(
+    view: &mut Option<View>,
+    cfg: &Config,
+    dir: &Path,
+    project: &str,
+    talk: &Talk,
+) -> Result<Ended, String> {
     if let Some(cmd) = talk.quiet(cfg, dir, project) {
         record_talk(project, &talk.name);
-        return run(cmd?, true);
+        return run_quiet(view, cmd?, talk);
     }
+    let mut run = |cmd: Command| converse_once(view, cmd, Some(&talk.name), || false);
     let new = cfg.agent_cmd("new")?;
     let agent = cfg.agent_name();
     let db = Db::open()?;
@@ -499,13 +433,15 @@ fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ende
             continuation((&new, &resume), agent, &session, last.as_deref(), talk)
     {
         let started = Instant::now();
-        let ended = run(command(&cmdline, message.as_deref(), dir, project)?, false)?;
+        let ended = run(command(&cmdline, message.as_deref(), dir, project)?)?;
         // すぐに失敗したら、続けられる会話がないとみなす
-        let failed = matches!(&ended, Ended::Exited(status) if !status.success());
+        let failed = matches!(&ended, Ended::Exited(code) if *code != 0);
         if !failed || started.elapsed() >= Duration::from_secs(3) {
             return Ok(ended);
         }
-        ui::info("new conversation");
+        if cfg.editor().is_some() {
+            ui::info("new conversation");
+        }
     }
     let id = new_session_id()?;
     if kept {
@@ -513,7 +449,7 @@ fn run_talk(cfg: &Config, dir: &Path, project: &str, talk: &Talk) -> Result<Ende
     }
     let prompt = format!("README.md を読んでください。\n\n{}", talk.request());
     let cmdline = new.replace(SESSION, &id);
-    run(command(&cmdline, Some(&prompt), dir, project)?, false)
+    run(command(&cmdline, Some(&prompt), dir, project)?)
 }
 
 #[cfg(test)]

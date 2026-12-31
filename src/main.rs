@@ -4,13 +4,13 @@ mod db;
 mod frontmatter;
 mod input;
 mod launch;
+mod pane;
 mod picker;
 mod project;
 mod term;
 mod text;
 mod theme;
 mod ui;
-mod web;
 
 use clap::{Parser, Subcommand};
 use std::process::exit;
@@ -98,7 +98,9 @@ fn cmd_new() -> Res {
     };
     let dir = project::create(&name, &dirs)?;
     ui::done(&format!("created {}", project::to_tilde(&dir)));
-    launch::hear(&cfg, &dir, &name)?;
+    if !launch::hear(&cfg, &dir, &name)? {
+        return Ok(0);
+    }
     if project::body_line(&name).is_none() {
         let Some(first) = ui::ask_first_prompt() else {
             return Ok(0);
@@ -130,8 +132,8 @@ fn resume_project(name: &str) -> Res {
     let dir = project::dir(name);
     let cfg = config::Config::load()?;
     ui::gap();
-    // ブラウザを開くと入力先が移るので、選び終えてから開く
-    let Some(talk) = launch::choose() else {
+    // エディターを開くと入力先が移るので、選び終えてから開く
+    let Some(talk) = launch::choose(&mut term::Inline) else {
         return Ok(0);
     };
     launch::prepare(&cfg, &dir, name);
