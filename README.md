@@ -148,8 +148,7 @@ files: ...                         # memm が管理する
     NOTE.md: agent用。メモ。まだ形になっていないもの
     TIMELINE.md: agent用。これまでの簡潔な履歴
   ```
-- CI は `cargo fmt --check`、`cargo clippy`、`cargo test` と、インストールしての動作確認。
-- リリースは、`Cargo.toml` の `version` を上げてコミットし、`v0.1.0` のようなタグを push する。GitHub Actions が Linux(x86_64)と macOS(x86_64、aarch64)のバイナリをビルドし、GitHub Releases に置く。
+- CI は `cargo fmt --check`、`cargo clippy`、`cargo test`。
 - CLI の表示は英語。ただし、action の説明と、次にすることを選ぶ一覧の説明は日本語。エージェントに渡すプロンプトと README の雛形は日本語。
 
 ## 未実装
