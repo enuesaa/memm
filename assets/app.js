@@ -1,6 +1,19 @@
-// 一気に全部を見せないように、ARTIFACT は `##` ごとに畳む。`## 要点` だけは開いておく
-for (const head of document.querySelectorAll('[data-file="ARTIFACT.md"] > h2')) {
-  if (head.textContent.trim() === '要点') continue;
+const artifact = document.querySelector('[data-file="ARTIFACT.md"]');
+
+// 一番上の `## 要点` は、README の下に移し、見出しの代わりに印を付ける。続きがなければ移さない
+const first = artifact?.firstElementChild;
+const readme = document.querySelector('header article');
+if (readme && first?.localName === 'h2' && first.textContent.trim() === '要点' && artifact.querySelector('h2 ~ h2')) {
+  const summary = document.createElement('div');
+  summary.dataset.file = 'ARTIFACT.md';
+  first.remove();
+  summary.innerHTML = '<svg class="mark" viewBox="0 0 24 24" role="img" aria-label="要点"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.8 2.8L16 9.5"/></svg>';
+  while (artifact.firstElementChild.localName !== 'h2') summary.append(artifact.firstChild);
+  readme.append(summary);
+}
+
+// 一気に全部を見せないように、ARTIFACT と NOTE は `##` ごとに畳む
+for (const head of document.querySelectorAll('main :is([data-file="ARTIFACT.md"], [data-file="NOTE.md"]) > h2')) {
   const details = document.createElement('details');
   const summary = document.createElement('summary');
   head.before(details);
@@ -9,14 +22,12 @@ for (const head of document.querySelectorAll('[data-file="ARTIFACT.md"] > h2')) 
   details.prepend(summary);
 }
 
-// 開いたものは、再読み込みしても開いておく
+// 開け閉めしたものは、再読み込みしてもそのままにする
 for (const details of document.querySelectorAll('main details')) {
   const key = `open ${details.dataset.file ?? ''} ${details.querySelector('h2').textContent}`;
-  details.open = sessionStorage.getItem(key) !== null;
-  details.addEventListener('toggle', () => {
-    if (details.open) sessionStorage.setItem(key, '');
-    else sessionStorage.removeItem(key);
-  });
+  const saved = sessionStorage.getItem(key);
+  if (saved !== null) details.open = saved === 'true';
+  details.addEventListener('toggle', () => sessionStorage.setItem(key, details.open));
 }
 
 // 見出しへ移る。畳まれていれば開く
@@ -36,7 +47,8 @@ document.addEventListener('click', (e) => {
   const href = decodeURIComponent(a.getAttribute('href') ?? '').replace(/^\.\//, '');
   const [file, title] = href.split('#');
   const files = [...document.querySelectorAll('main [data-file]')];
-  const doc = file ? files.find((f) => f.dataset.file === file) : a.closest('[data-file]') ?? files[0];
+  const from = file || a.closest('[data-file]')?.dataset.file;
+  const doc = from ? files.find((f) => f.dataset.file === from) : files[0];
   if (timeline && file === 'TIMELINE.md') timeline.showPopover();
   else if (title) {
     const heads = [...(doc?.querySelectorAll('h2, h3, h4') ?? [])];

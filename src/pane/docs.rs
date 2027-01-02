@@ -1,19 +1,20 @@
 //! メニューの下に見せる文書。プロジェクト直下の Markdown を読むだけで、書き込まない。
 //!
 //! 選んだり開いたりしなくても読めるように、全部のファイルを畳まずに出す。
-//! README、ARTIFACT、残りの3つの枠を縦に並べ、上の枠から順に送る。
+//! 左に README と ARTIFACT の要点、右に ARTIFACT の続きと残りの枠を置き、README から順に送る。狭ければ、縦に並べる。
 
 use super::markdown::{self, Piece, Row};
 use crate::frontmatter;
 use crate::term::plain;
-use crate::theme::{self, DIM, TEXT};
+use crate::theme::{self, ACCENT, DIM, HEADING, TEXT};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::MouseEvent;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Modifier;
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -31,6 +32,8 @@ pub enum Effect {
     Copy(String),
     /// http か https の URL
     Browse(String),
+    /// 文書をブラウザで開く
+    Open,
 }
 
 /// 見出しの位置。リンクで移るのに使う。ファイルの先頭は、見出しを空にする。
@@ -46,6 +49,8 @@ struct Sheet {
     rows: Vec<Row>,
     links: Vec<Link>,
     spots: Vec<Spot>,
+    /// 左に移した要点の行。押すと、文書をブラウザで開く
+    summary: Range<usize>,
     offset: usize,
     /// 選んでいる文字の範囲。(行, 桁)の始点と終点
     selected: Option<((usize, usize), (usize, usize))>,
@@ -154,14 +159,19 @@ impl Sheet {
         out.trim_end().to_string()
     }
 
-    fn render(&self, area: Rect, buf: &mut Buffer) {
+    /// `chosen` なら、要点を操作しているところの色にする。
+    fn render(&self, chosen: bool, area: Rect, buf: &mut Buffer) {
         let range = self.range();
         let rows = self.rows.iter().enumerate().skip(self.offset);
         for ((n, row), y) in rows.zip(area.y..area.bottom()) {
             let mut x = area.x;
             for piece in &row.pieces {
                 let left = area.right().saturating_sub(x) as usize;
-                (x, _) = buf.set_stringn(x, y, &piece.text, left, piece.style);
+                let style = match chosen && self.summary.contains(&n) {
+                    true => piece.style.fg(ACCENT),
+                    false => piece.style,
+                };
+                (x, _) = buf.set_stringn(x, y, &piece.text, left, style);
             }
             if let Some((from, to)) = range
                 && (from.0..=to.0).contains(&n)
@@ -185,11 +195,24 @@ struct Pane {
     sheet: Sheet,
     /// 枠の位置と大きさ
     frame: Rect,
+    /// 枠の線を引かない
+    plain: bool,
+}
+
+/// 枠の中で、文書を出すところ。線を引かないときは、左の端から出す。
+fn inner(frame: Rect, plain: bool) -> Rect {
+    let area = super::docs_inner(frame);
+    let indent = if plain { area.x - frame.x } else { 0 };
+    Rect {
+        x: area.x - indent,
+        width: area.width + indent,
+        ..area
+    }
 }
 
 impl Pane {
     fn area(&self) -> Rect {
-        super::docs_inner(self.frame)
+        inner(self.frame, self.plain)
     }
 
     fn height(&self) -> usize {
@@ -219,15 +242,17 @@ impl Pane {
         Some((top.min(last), len))
     }
 
-    fn render(&self, color: Color, buf: &mut Buffer) {
-        let mut border = super::border(color);
+    fn render(&self, chosen: bool, buf: &mut Buffer) {
+        let mut border = super::border(DIM);
         // いつもの3つは、置き場所と中身で分かるので名前を出さない
         if ![README, ARTIFACT, NOTE].map(label).contains(&self.name) {
             border = border.title(Span::styled(format!(" {} ", self.name), theme::fg(DIM)));
         }
-        border.render(self.frame, buf);
+        if !self.plain {
+            border.render(self.frame, buf);
+        }
         let area = self.area();
-        self.sheet.render(area, buf);
+        self.sheet.render(chosen, area, buf);
         let bar = Rect {
             x: self.frame.right().saturating_sub(2),
             width: 1,
@@ -243,6 +268,25 @@ impl Pane {
 
 /// 枠を分けるのに要る高さ。足りなければ、1つの枠にまとめる
 const SPLIT: u16 = 18;
+
+/// 左右に分けるのに要る幅。足りなければ、縦に並べる
+const COLUMNS: u16 = 90;
+/// 広い端末でも、これより広げない。1行が長いと、目で追いにくい
+pub const MAX_WIDTH: u16 = 116;
+/// 左右の枠の間
+const GAP: u16 = 2;
+
+/// README を置く左と、残りを置く右に分ける。
+fn columns(area: Rect) -> (Rect, Rect) {
+    let width = area.width * 3 / 10;
+    let left = Rect { width, ..area };
+    let right = Rect {
+        x: left.right() + GAP,
+        width: area.width.saturating_sub(width + GAP),
+        ..area
+    };
+    (left, right)
+}
 
 /// 枠の高さを決める。`rows` は中身の行数。主に読む `main` を広く取り、残りは中身に合わせる。
 fn heights(rows: &[usize], main: usize, total: u16) -> Vec<u16> {
@@ -308,9 +352,12 @@ impl Docs {
         true
     }
 
-    /// 見せるファイル。見出しだけのものは、まだ何もないので出さない。
+    /// 見せるファイル。見出しだけのものは、まだ何もないので出さない。履歴は、ブラウザの画面だけに出す。
     fn names(&self) -> impl Iterator<Item = &str> {
         let shown = |name: &&str| {
+            if *name == TIMELINE {
+                return false;
+            }
             let text = self.texts.get(*name);
             text.is_some_and(|t| frontmatter::first_body_line(t).is_some())
         };
@@ -325,18 +372,62 @@ impl Docs {
     }
 
     fn lay_out(&mut self) {
-        let width = super::docs_inner(self.area).width as usize;
-        if width == 0 {
+        if super::docs_inner(self.area).width == 0 {
             return;
         }
-        let split = self.area.height >= SPLIT;
+        let names: Vec<&str> = self.names().collect();
+        let (readme, rest): (Vec<&str>, Vec<&str>) = names.iter().partition(|n| **n == README);
+        let mut panes = if self.wide() {
+            let (left, right) = columns(self.area);
+            // 左は線を引かず、中身の分だけの高さにする
+            let mut panes = self.stack(&readme, left, true);
+            if let Some((summary, _)) = self.summary() {
+                let width = inner(left, true).width as usize;
+                let sheet = &mut panes[0].sheet;
+                sheet.blank(1);
+                let start = sheet.rows.len();
+                sheet.markdown(ARTIFACT, summary, width.saturating_sub(2));
+                // 見出しの代わりに、頭に印を付ける。続きの行は字下げする
+                for (i, row) in sheet.rows[start..].iter_mut().enumerate() {
+                    let mark = if i == 0 { "✓ " } else { "  " };
+                    let mark = Piece::new(mark.to_string(), theme::bold(HEADING));
+                    row.pieces.insert(0, mark);
+                }
+                sheet.summary = start..sheet.rows.len();
+            }
+            let rows = u16::try_from(panes[0].sheet.rows.len()).unwrap_or(u16::MAX);
+            panes[0].frame.height = rows.saturating_add(2).min(left.height);
+            panes.extend(self.stack(&rest, right, false));
+            panes
+        } else {
+            self.stack(&names, self.area, false)
+        };
+        for pane in &mut panes {
+            // 見ていた位置を残す
+            let old = self.panes.iter().find(|old| old.name == pane.name);
+            pane.sheet.offset = old.map_or(0, |old| old.sheet.offset);
+            pane.scroll(0);
+        }
+        self.active = self.active.min(panes.len() - 1);
+        self.panes = panes;
+    }
+
+    /// 左右に分けるか。片方に出すものがなければ、分けない。
+    fn wide(&self) -> bool {
+        let has = |readme: bool| self.names().any(|n| (n == README) == readme);
+        self.area.width >= COLUMNS && has(true) && has(false)
+    }
+
+    /// 枠に分けて、`area` に縦に並べる。
+    fn stack(&self, names: &[&str], area: Rect, plain: bool) -> Vec<Pane> {
+        let width = inner(area, plain).width as usize;
+        let split = area.height >= SPLIT;
         let group = |name: &str| match name {
             _ if !split => 0,
             README => 0,
             ARTIFACT => 1,
             _ => 2,
         };
-        let names: Vec<&str> = self.names().collect();
         let mut panes: Vec<Pane> = vec![];
         for files in names.chunk_by(|a, b| group(a) == group(b)) {
             let mut sheet = Sheet::default();
@@ -347,37 +438,56 @@ impl Docs {
             panes.push(Pane {
                 name: label(files[0]),
                 sheet,
-                frame: self.area,
+                frame: area,
+                plain,
             });
         }
         if panes.is_empty() {
             panes.push(Pane {
                 name: label(README),
-                frame: self.area,
+                frame: area,
                 ..Pane::default()
             });
         }
         let rows: Vec<usize> = panes.iter().map(|p| p.sheet.rows.len()).collect();
         let main = panes.iter().position(|p| p.name == label(ARTIFACT));
-        let heights = heights(&rows, main.unwrap_or(panes.len() - 1), self.area.height);
-        let mut y = self.area.y;
+        let heights = heights(&rows, main.unwrap_or(panes.len() - 1), area.height);
+        let mut y = area.y;
         for (pane, height) in panes.iter_mut().zip(heights) {
-            pane.frame = Rect {
-                y,
-                height,
-                ..self.area
-            };
+            pane.frame = Rect { y, height, ..area };
             y += height;
-            // 見ていた位置を残す
-            let old = self.panes.iter().find(|old| old.name == pane.name);
-            pane.sheet.offset = old.map_or(0, |old| old.sheet.offset);
-            pane.scroll(0);
         }
-        self.active = self.active.min(panes.len() - 1);
-        self.panes = panes;
+        panes
     }
 
     fn file(&self, sheet: &mut Sheet, name: &str, width: usize) {
+        if name == ARTIFACT
+            && self.wide()
+            && let Some((_, rest)) = self.summary()
+        {
+            return sheet.markdown(name, rest, width);
+        }
+        sheet.markdown(name, self.body(name), width);
+    }
+
+    /// ARTIFACT の一番上にある要点の中身と、その続き。続きがなければ分けない。
+    fn summary(&self) -> Option<(&str, &str)> {
+        let body = self.body(ARTIFACT).trim_start();
+        let first = body.lines().next()?;
+        if first.strip_prefix("## ")?.trim() != "要点" {
+            return None;
+        }
+        let next = ["\n## ", "\n# "]
+            .iter()
+            .filter_map(|h| body.find(h))
+            .min()?;
+        let (summary, rest) = body.split_at(next + 1);
+        let (_, summary) = summary.split_once('\n')?;
+        frontmatter::first_body_line(rest).map(|_| (summary, rest))
+    }
+
+    /// 見せる本文。frontmatter と、分かりきった見出しは除く。
+    fn body(&self, name: &str) -> &str {
         let text = self.texts.get(name).map_or("", String::as_str);
         // 見出しが、メニューにあるプロジェクトの名前や、ファイルの名前と同じなら繰り返さない
         let project = self.dir.file_name().unwrap_or_default().to_string_lossy();
@@ -385,11 +495,7 @@ impl Docs {
             README => &project,
             _ => name.strip_suffix(".md").unwrap_or(name),
         };
-        let body = without_title(frontmatter::split(text).1, label);
-        match name {
-            TIMELINE => sheet.markdown(name, &newest_first(body), width),
-            _ => sheet.markdown(name, body, width),
-        }
+        without_title(frontmatter::split(text).1, label)
     }
 
     /// 今の枠から送る。端まで来ていれば、隣の枠に移って送る。収まっている枠は飛ばす。
@@ -426,10 +532,6 @@ impl Docs {
         } else {
             0
         };
-    }
-
-    pub fn at_end(&self) -> bool {
-        self.next(true).is_none()
     }
 
     fn press(&mut self, link: usize) -> Option<Effect> {
@@ -513,14 +615,16 @@ impl Docs {
             return (!text.is_empty()).then_some(Effect::Copy(text));
         }
         sheet.selected = None;
-        let link = sheet.link_at(from)?;
-        self.press(link)
+        match sheet.link_at(from) {
+            Some(link) => self.press(link),
+            None => sheet.summary.contains(&from.0).then_some(Effect::Open),
+        }
     }
 
-    /// `color` は枠の色。
-    pub fn render(&self, color: Color, buf: &mut Buffer) {
+    /// `chosen` は、Enter で文書をブラウザに開けるとき。
+    pub fn render(&self, chosen: bool, buf: &mut Buffer) {
         for pane in &self.panes {
-            pane.render(color, buf);
+            pane.render(chosen, buf);
         }
     }
 }
@@ -530,7 +634,7 @@ fn label(file: &str) -> String {
 }
 
 /// プロジェクト直下の .md(通常のファイルだけ。シンボリックリンクは除く)。
-/// README, ARTIFACT, NOTE, TIMELINE を先に、残りは名前順。
+/// README, ARTIFACT, NOTE を先に、残りは名前順。
 fn md_files(dir: &Path) -> Vec<(String, u128)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return vec![];
@@ -549,7 +653,7 @@ fn md_files(dir: &Path) -> Vec<(String, u128)> {
         })
         .collect();
     let rank = |n: &str| {
-        let order = [README, ARTIFACT, NOTE, TIMELINE];
+        let order = [README, ARTIFACT, NOTE];
         order.iter().position(|o| *o == n).unwrap_or(order.len())
     };
     files.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then(a.cmp(b)));
@@ -561,23 +665,6 @@ fn without_title<'a>(body: &'a str, label: &str) -> &'a str {
     let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
     let same = first.strip_prefix("# ").is_some_and(|t| t.trim() == label);
     if same { rest } else { body }
-}
-
-/// 末尾に足していく履歴を、新しいものから並べる。
-fn newest_first(body: &str) -> String {
-    let mut items: Vec<String> = vec![];
-    let mut head = String::new();
-    for line in body.lines() {
-        if line.starts_with("- ") {
-            items.push(String::new());
-        }
-        let to = items.last_mut().unwrap_or(&mut head);
-        to.push_str(line);
-        to.push('\n');
-    }
-    items.push(head);
-    items.reverse();
-    items.concat()
 }
 
 /// 見出しを比べるために、空白や記号の違いをなくす。
@@ -691,7 +778,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.0.join("secret.txt"), dir.0.join("link.md")).unwrap();
         let docs = open(&dir, 50);
         let names: Vec<_> = docs.names().collect();
-        assert_eq!(names, [README, ARTIFACT, NOTE, TIMELINE, "メモ.md"]);
+        assert_eq!(names, [README, ARTIFACT, NOTE, "メモ.md"]);
     }
 
     #[test]
@@ -702,17 +789,54 @@ mod tests {
         assert_eq!(names, ["README", "ARTIFACT", "NOTE"]);
         let shown = text(&docs);
         assert!(shown.starts_with("p\n指示です\n要点\n"), "{shown}");
-        for part in ["詳しい話", "日本語", "TIMELINE ─"] {
+        for part in ["詳しい話", "日本語", "メモ ─"] {
             assert!(shown.contains(part), "{part}: {shown}");
         }
-        assert!(!shown.contains("goal") && !shown.contains("himitsu"));
-        assert!(shown.find("2日目") < shown.find("1日目"));
+        assert!(!shown.contains("goal") && !shown.contains("himitsu") && !shown.contains("日目"));
         // 隙間なく並べる。低ければ1つにまとめる
         let total: u16 = docs.panes.iter().map(|p| p.frame.height).sum();
         assert_eq!(total, 50);
         assert_eq!(open(&dir, SPLIT - 1).panes.len(), 1);
         fs::remove_file(dir.0.join(README)).unwrap();
         assert_eq!(open(&dir, 50).panes.len(), 2);
+    }
+
+    #[test]
+    fn readme_is_on_the_left_when_wide() {
+        let dir = project("columns");
+        let mut docs = Docs::new(&dir.0);
+        docs.resize(Rect::new(10, 2, 100, 40));
+        let frames: Vec<_> = docs.panes.iter().map(|p| p.frame).collect();
+        // README の2行、空き1行、要点の2行に、上下の空きを入れて7行
+        assert_eq!(frames[0], Rect::new(10, 2, 30, 7));
+        let rows = |i: usize| -> Vec<String> {
+            let rows = docs.panes[i].sheet.rows.iter();
+            rows.map(Row::text).collect()
+        };
+        assert!(rows(0)[3].starts_with("✓ • 上げる") && rows(0)[4].starts_with("  • 外"));
+        assert!(!rows(0).contains(&"要点".to_string()));
+        assert_eq!(rows(1)[0], "決定 事項");
+        // 線がないので、左の端から出す。1行目の高さは右と揃える
+        assert_eq!(docs.panes[0].area(), Rect::new(10, 3, 27, 5));
+        assert_eq!(docs.panes[1].area().y, 3);
+        assert_eq!((frames[1].x, frames[1].y, frames[1].width), (42, 2, 68));
+        assert_eq!((frames[2].x, frames[2].bottom()), (42, 42));
+        // 要点を押すと、文書を開く。中のリンクは、そのまま使える
+        assert_eq!(click(&mut docs, "✓"), Some(Effect::Open));
+        assert_eq!(click(&mut docs, "指示です"), None);
+        let url = "https://example.com".to_string();
+        assert_eq!(click(&mut docs, "外"), Some(Effect::Browse(url)));
+        // 低くても、README は左のまま
+        docs.resize(Rect::new(10, 2, 100, SPLIT - 1));
+        assert_eq!(docs.panes.len(), 2);
+        // 要点しかなければ、右に残す
+        fs::write(dir.0.join(ARTIFACT), "## 要点\n\nまだない\n").unwrap();
+        docs.refresh();
+        assert_eq!(docs.panes[1].sheet.rows[0].text(), "要点");
+        // 片方しかなければ分けない
+        fs::remove_file(dir.0.join(README)).unwrap();
+        docs.refresh();
+        assert_eq!(docs.panes[0].frame.width, 100);
     }
 
     #[test]
@@ -736,7 +860,7 @@ mod tests {
         }
         let mut docs = open(&dir, 30);
         let mut seen = vec![];
-        while !docs.at_end() {
+        while docs.next(true).is_some() {
             docs.scroll(3);
             seen.push(docs.active);
         }

@@ -39,7 +39,7 @@ const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"
 const MENU: u16 = 2;
 /// メニューの項目の名前の周りに空ける幅。前に1桁、後ろに印(` ✓`)と次の項目までの間
 const AROUND: u16 = 5;
-const EXIT: &str = "EXIT";
+const EXIT: &str = "exit";
 /// 文書の1行の幅の上限。長すぎると読みにくい
 const LINE: u16 = 100;
 /// 擬似端末の大きさの下限。小さすぎると、全角文字を置けない
@@ -204,7 +204,7 @@ fn split(area: Rect) -> (Rect, Rect) {
 }
 
 /// プロジェクトの名前を、見出しらしくする。`nextjs-update` なら `Nextjs Update`。
-fn title(name: &str) -> String {
+pub fn title(name: &str) -> String {
     let word = |word: &str| {
         let mut chars = word.chars();
         let first = chars.next().map(|c| c.to_uppercase().to_string());
@@ -220,16 +220,18 @@ fn split_home(body: Rect) -> (Rect, Rect) {
     let frame = frame(body);
     // 狭くて枠の周りを空けないときは、下も空けない
     let bottom = frame.bottom().max(body.bottom().saturating_sub(1));
+    let width = frame.width.min(docs::MAX_WIDTH);
     let docs = Rect {
+        x: frame.x + (frame.width - width) / 2,
         y: body.y,
+        width,
         height: bottom.saturating_sub(body.y + 1),
-        ..frame
     };
     let exit = Rect {
         y: docs.bottom(),
         width: EXIT.len() as u16,
         height: 1,
-        ..frame
+        ..docs
     };
     (docs, exit.intersection(body))
 }
@@ -702,7 +704,9 @@ impl View {
             KeyCode::Up if self.framed() => return self.wheel_frame(MouseEventKind::ScrollUp),
             KeyCode::Down if self.framed() => return self.wheel_frame(MouseEventKind::ScrollDown),
             // 日本語入力のままだと、全角の空白が届く
-            KeyCode::Char(' ' | '\u{3000}') if self.shown() != Shown::Nothing => {
+            KeyCode::Char(' ' | '\u{3000}')
+                if matches!(self.shown(), Shown::Talk | Shown::Beside) =>
+            {
                 self.side = Side::Body;
             }
             KeyCode::Char('x') => return Ok(self.stop()),
@@ -730,9 +734,6 @@ impl View {
             KeyCode::Down => self.docs.scroll(3),
             KeyCode::PageUp => self.docs.turn(false),
             KeyCode::PageDown => self.docs.turn(true),
-            // 戻るキーを知らなくても読み直せるように、最後まで来たら先頭に戻る
-            KeyCode::Char(' ' | '\u{3000}') if self.docs.at_end() => self.docs.jump(false),
-            KeyCode::Char(' ' | '\u{3000}') => self.docs.turn(true),
             KeyCode::Home => self.docs.jump(false),
             KeyCode::End => self.docs.jump(true),
             _ => return false,
@@ -1072,8 +1073,7 @@ impl View {
                 let lines = prompt.lines(area.width, area.height);
                 f.render_widget(Paragraph::new(lines), area);
             } else if shown == Shown::Home {
-                let chosen = web::is_open() && !on_exit;
-                docs.render(if chosen { ACCENT } else { DIM }, f.buffer_mut());
+                docs.render(web::is_open() && !on_exit, f.buffer_mut());
                 let style = match on_exit {
                     true => theme::bold(ACCENT),
                     false => theme::fg(SUB),
@@ -1257,6 +1257,7 @@ fn is_prefix(key: &KeyEvent, enhanced: bool) -> bool {
 fn hand_over(effect: Effect) {
     match effect {
         Effect::Copy(text) => copy(text),
+        Effect::Open => web::browse(),
         Effect::Browse(url) => {
             let prog = if cfg!(target_os = "macos") {
                 "open"
@@ -1324,8 +1325,8 @@ mod tests {
         // 大きさがなくても止まらない
         split_home(split(Rect::new(0, 0, 0, 0)).1);
         let (docs, exit) = split_home(Rect::new(0, 2, 200, 48));
-        assert_eq!(docs, Rect::new(25, 2, 150, 46));
-        assert_eq!(exit, Rect::new(25, 48, 4, 1));
+        assert_eq!(docs, Rect::new(42, 2, 116, 46));
+        assert_eq!(exit, Rect::new(42, 48, 4, 1));
         in_frame(Rect::new(0, 0, 0, 0));
         // 広ければ周りを空け、狭ければ空けない
         assert_eq!(

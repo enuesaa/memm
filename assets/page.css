@@ -9,9 +9,6 @@
   --strong: #e4e6ea;
   --muted: #9a9ea7;
   --link: #8fb4ea;
-  --bar: 48px;
-  /* 本文の左の余白。右に frontmatter があるので、左に寄せる */
-  --side: max(0px, (100% - 720px) * .2);
 }
 
 body {
@@ -21,45 +18,33 @@ body {
   font: 16px/1.85 -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
 }
 
-/* 操作はここにまとめ、どこまで読み進めても上の端に残す。背景は本文と同じで、帯には見せない */
-#status {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  box-sizing: border-box;
-  height: var(--bar);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 20px;
-  background: var(--bg);
-}
+/* memm ごと終わらせる。めったに使わないので、左下の隅に置く。幅が狭ければ、文章に重ならないように上に置く */
+#status { max-width: 740px; margin: -24px auto 32px; }
+.exit { box-sizing: border-box; width: 72px; height: 32px; padding: 0; border-radius: 8px; color: var(--muted); }
+.exit:disabled { cursor: default; }
 /* memm が終わった後は、押せるものを残さない */
-body[data-state="gone"] { --bar: 0px; }
 body[data-state="gone"] #status { display: none; }
 
-#status > button { flex: none; box-sizing: border-box; height: 32px; border-radius: 8px; }
-/* memm ごと終わらせる。めったに使わないので、離して左端に置く */
-.exit { width: 72px; margin-right: auto; padding: 0; background: none; color: var(--muted); }
-.exit:disabled { background: none; cursor: default; }
+/* 左に README と要点、右に残りの文書。1行は全角で42字まで */
+body { padding: 48px 32px 96px; }
+header, main { max-width: 740px; margin: 0 auto; }
+header { margin-bottom: 40px; }
+header h1 { font-size: 26px; line-height: 1.3; }
+header [data-file] { position: relative; margin-top: 28px; padding-left: 30px; }
+/* 要点の印 */
+.mark { position: absolute; left: 0; top: 4px; width: 20px; color: var(--link); }
+main [data-file] { box-sizing: border-box; margin-bottom: 24px; padding: 28px 32px; border: 1px solid var(--line); border-radius: 12px; }
+main :is(h2, h3, h4, details, [data-file]) { scroll-margin-top: 24px; }
+main [data-file] > :first-child { margin-top: 0; }
+main [data-file] > :last-child { margin-bottom: 0; }
 
-
-/* README を一番上に大きく置く。frontmatter はその右 */
-header {
-  display: grid;
-  grid-template-columns: var(--side) minmax(0, 720px) minmax(0, 1fr);
-  padding: 16px 0 24px;
+@media (min-width: 1080px) {
+  body:has(> header) { display: grid; grid-template-columns: 300px minmax(0, 740px); justify-content: center; gap: 56px; }
+  #status { position: fixed; left: 20px; bottom: 20px; margin: 0; }
+  header, main { margin: 0; }
+  /* 右を読み進めても、左は残す。下は exit の分を空ける */
+  header { position: sticky; top: 48px; align-self: start; max-height: calc(100vh - 128px); overflow-y: auto; padding-top: 28px; box-sizing: border-box; font-size: 15px; }
 }
-header article { grid-column: 2; min-width: 0; padding: 0 24px; font-size: 17px; }
-header article h1 { font-size: 34px; line-height: 1.3; }
-/* 右端に寄せ、左端は上のボタンの並びに揃える */
-header aside { grid-column: 3; justify-self: end; box-sizing: border-box; width: 100%; min-width: 0; max-width: 420px; padding: 10px 20px 0 0; }
-header pre.fm { padding: 0; border: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-
-/* 1行は全角で42字まで */
-main { display: grid; grid-template-columns: var(--side) minmax(0, 720px) minmax(0, 1fr); }
-main section { grid-column: 2; box-sizing: border-box; min-width: 0; min-height: 100vh; padding: 0 24px 96px; }
-section :is(h2, h3, h4, details, [data-file]) { scroll-margin-top: calc(var(--bar) + 16px); }
 
 article, section { overflow-wrap: break-word; text-wrap: pretty; }
 :is(article, section) > :first-child { margin-top: 0; }
@@ -69,24 +54,20 @@ h1 { margin: 40px 0 24px; font-size: 26px; }
 h2 { margin: 48px 0 16px; font-size: 20px; }
 h3 { font-size: 17px; }
 
-/* 要点の下に畳んだもの */
-main summary { display: flex; align-items: baseline; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); cursor: pointer; list-style: none; }
+/* 畳めるもの */
+main summary { display: flex; align-items: baseline; gap: 10px; cursor: pointer; list-style: none; }
 main summary::-webkit-details-marker { display: none; }
 main summary::before { content: ""; flex: none; align-self: center; width: 6px; height: 6px; margin: 0 4px 0 2px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
 main details[open] > summary::before { transform: rotate(45deg); }
 /* 要点の行など、文書の中の見出しへのリンク */
-main li > a[href^="#"] { color: inherit; text-decoration-color: var(--line); text-underline-offset: 5px; }
-main li > a[href^="#"]:hover { color: var(--strong); text-decoration-color: currentColor; }
+li > a[href^="#"] { color: inherit; text-decoration-color: var(--line); text-underline-offset: 5px; }
+li > a[href^="#"]:hover { color: var(--strong); text-decoration-color: currentColor; }
 main summary h2 { margin: 0; font-size: 17px; }
 main summary:hover h2 { color: #fff; }
-main details[open] { padding-bottom: 24px; }
-:not(details, summary) + details { margin-top: 40px; }
-main [data-file="ARTIFACT.md"] { padding-top: 40px; }
-main [data-file="ARTIFACT.md"] > :first-child { margin-top: 0; }
-/* 成果物と混ざらないように、大きく離す */
-main [data-file="NOTE.md"] { margin-top: 160px; }
-main [data-file="NOTE.md"] > h2 { margin: 32px 0 12px; font-size: 17px; }
-main [data-file="NOTE.md"] > h2:first-child { margin-top: 0; }
+main [data-file] > details + details { margin-top: 16px; }
+main [data-file] > details[open] + details { margin-top: 32px; }
+main details[open] > summary { margin-bottom: 16px; }
+main details > :last-child { margin-bottom: 0; }
 /* 成果物ではないファイル */
 details[data-file] > summary h2 { color: var(--muted); }
 
@@ -113,7 +94,7 @@ table { display: block; width: max-content; max-width: 100%; overflow-x: auto; b
 th, td { padding: 6px 14px; border: 1px solid var(--line); }
 th { background: var(--bg-box); color: var(--strong); }
 
-/* frontmatter は本文より目立たせない。長い行は折り返さず、横に送る */
+/* frontmatter は本文より目立たせない */
 pre.fm { margin: 0 0 20px; padding: 10px 14px; border: 1px solid var(--line); background: none; line-height: 1.7; opacity: .6; }
 pre.fm:hover { opacity: 1; }
 pre.fm code { font-size: 12px; }
@@ -121,11 +102,13 @@ pre.fm code { font-size: 12px; }
 button { border: 1px solid var(--line); background: var(--bg-nav); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
 button:hover { background: var(--line); }
 
-/* これまでの履歴。毎回は見ないので、右下の隅のボタンで開く */
+/* これまでの履歴と、README の frontmatter。毎回は見ないので、右の隅のボタンで開く。履歴は下、frontmatter は上 */
 .corner { position: fixed; right: 20px; bottom: 20px; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border-radius: 50%; color: var(--muted); }
+.corner[popovertarget="yaml"] { top: 20px; bottom: auto; }
 .corner:hover { color: var(--strong); }
-.corner svg { width: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-#timeline {
+.corner svg { width: 22px; }
+:is(.corner svg, .mark) { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+[popover] {
   inset: auto 20px 76px auto;
   box-sizing: border-box;
   width: min(480px, calc(100vw - 40px));
@@ -140,13 +123,9 @@ button:hover { background: var(--line); }
   line-height: 1.7;
 }
 #timeline h1 { display: none; }
-#timeline > :last-child { margin-bottom: 0; }
+[popover] > :last-child { margin-bottom: 0; }
 /* 末尾に足していくので、新しいものを上に見せる */
 #timeline > ul { display: flex; flex-direction: column-reverse; gap: 8px; }
 #timeline > ul > li { margin: 0; }
-
-/* 右に置く幅がなければ、frontmatter は README の下に回す */
-@media (max-width: 1240px) {
-  :root { --side: max(0px, (100% - 720px) / 2); }
-  header aside { grid-column: 2; justify-self: stretch; max-width: none; padding: 16px 24px 0; }
-}
+#yaml { inset: 76px 20px auto auto; }
+#yaml pre { padding: 0; border: 0; white-space: pre-wrap; overflow-wrap: anywhere; opacity: 1; }

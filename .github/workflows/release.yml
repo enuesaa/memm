@@ -24,9 +24,6 @@ jobs:
       ARCHIVE_NAME: memm-${{ github.ref_name }}-${{ matrix.platform.target }}
     steps:
       - uses: actions/checkout@v7
-      # for sqlite
-      - if: matrix.platform.os == 'ubuntu-24.04'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform.target }}

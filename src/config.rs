@@ -3,7 +3,7 @@ use crate::{Res, term, ui};
 use clap::Subcommand;
 use std::collections::BTreeMap;
 
-/// 設定値。DB に値がなければ組み込みの既定値を使う。
+/// 設定値。保存した値がなければ組み込みの既定値を使う。
 pub struct Config {
     /// key -> (value, 既定値かどうか)
     map: BTreeMap<String, (String, bool)>,

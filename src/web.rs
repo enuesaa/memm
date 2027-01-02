@@ -242,10 +242,10 @@ impl Site {
         format!("{}\n{files}", self.pid)
     }
 
-    /// README を上に、TIMELINE を隅のボタンに、ARTIFACT と NOTE を続けて、残りのファイルを畳んで、1ページにまとめる。
+    /// README を左に、ARTIFACT と NOTE と、畳んだ残りのファイルを右に置く。TIMELINE と README の frontmatter は、隅のボタンで開く。
     fn page(&self) -> String {
         let (mut header, mut files_html) = (String::new(), String::new());
-        let mut timeline = String::new();
+        let (mut timeline, mut meta) = (String::new(), String::new());
         // 読む前の状態を渡す。読んだ直後の変更も、次の確認で見つけられる
         let files = md_files(&self.dir);
         let state = html_escape(&self.state(&files));
@@ -263,10 +263,12 @@ impl Site {
             }
             let (frontmatter, body) = render_markdown(&text);
             if name == README {
-                let frontmatter = readme_frontmatter(&text);
-                header = format!(
-                    "<header><article>{body}</article><aside>{frontmatter}</aside></header>"
-                );
+                meta = readme_frontmatter(&text);
+                // 見出しがプロジェクトの名前のままなら、端末の画面と同じ形にする
+                let heading = |name: &str| format!("<h1>{}</h1>", html_escape(name));
+                let title = heading(&crate::pane::title(&self.project));
+                let body = body.replacen(&heading(&self.project), &title, 1);
+                header = format!("<header><article>{body}</article></header>");
                 continue;
             }
             let label = html_escape(&name[..name.len() - ".md".len()]);
@@ -296,26 +298,35 @@ impl Site {
                 _ => format!("<script defer src=\"{path}\"></script>"),
             })
             .collect();
-        let title = html_escape(&self.project);
+        let title = html_escape(&crate::pane::title(&self.project));
         format!(
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>{head}</head>\
-         <body data-state=\"{state}\"><div id=\"status\"><button class=\"exit\" data-pid=\"{}\">exit</button></div>{header}<main><section>{files_html}</section></main>{timeline}</body></html>",
+         <body data-state=\"{state}\"><div id=\"status\"><button class=\"exit\" data-pid=\"{}\">exit</button></div>{header}<main><section>{files_html}</section></main>{timeline}{meta}</body></html>",
             self.pid
         )
     }
 }
 
-/// 右下の隅のボタンで開く、これまでの履歴。まだなければ、ボタンも出さない。
+/// 右下の隅のボタンで開く、これまでの履歴。まだなければ、開いたときにそう伝える。
 fn timeline_popover(text: &str) -> String {
-    if frontmatter::first_body_line(text).is_none() {
-        return String::new();
-    }
-    let body = render_markdown(text).1;
+    let body = match frontmatter::first_body_line(text) {
+        Some(_) => render_markdown(text).1,
+        None => "<p>まだ履歴はありません</p>".to_string(),
+    };
+    popover(
+        "timeline",
+        "<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3.5 2\"/>",
+        &body,
+    )
+}
+
+/// 隅のボタンと、押すと開く中身。
+fn popover(id: &str, icon: &str, body: &str) -> String {
     format!(
-        "<button class=\"corner\" popovertarget=\"timeline\" title=\"timeline\" aria-label=\"timeline\">\
-         <svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3.5 2\"/></svg></button>\
-         <article id=\"timeline\" popover>{body}</article>"
+        "<button class=\"corner\" popovertarget=\"{id}\" title=\"{id}\" aria-label=\"{id}\">\
+         <svg viewBox=\"0 0 24 24\" aria-hidden=\"true\">{icon}</svg></button>\
+         <article id=\"{id}\" popover>{body}</article>"
     )
 }
 
@@ -335,9 +346,13 @@ fn readme_frontmatter(text: &str) -> String {
         .collect();
     match kept.is_empty() {
         true => String::new(),
-        false => format!(
-            "<pre class=\"fm\"><code>{}</code></pre>",
-            html_escape(&kept.join("\n"))
+        false => popover(
+            "yaml",
+            "<path d=\"M9 4c-5 0-1 7-5 8 4 1 0 8 5 8M15 4c5 0 1 7 5 8-4 1 0 8-5 8\"/>",
+            &format!(
+                "<pre class=\"fm\"><code>{}</code></pre>",
+                html_escape(&kept.join("\n"))
+            ),
         ),
     }
 }
@@ -458,11 +473,11 @@ mod tests {
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in {body}"));
         let order = [
             "<div id=\"status\"><button class=\"exit\"",
-            "<header><article><h1>p</h1>",
-            "<aside><pre class=\"fm\"><code>lookup: []",
+            "<header><article><h1>P</h1>",
             "<main><section><div data-file=\"ARTIFACT.md\"><p>成果",
             "<div data-file=\"NOTE.md\">",
             "<details data-file=\"メモ.md\"><summary><h2>メモ</h2></summary>",
+            "<article id=\"yaml\" popover><pre class=\"fm\"><code>lookup: []",
         ];
         assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])));
         assert!(!body.contains(">NOTE</h") && !body.contains("<h1>ARTIFACT</h1>"));
@@ -479,12 +494,14 @@ mod tests {
     fn timeline_is_a_popover_not_a_tab() {
         let d = project_dir("timeline");
         let body = get(&d, "/").body;
-        assert!(!body.contains("#TIMELINE.md") && !body.contains("popover"));
+        assert!(
+            !body.contains("#TIMELINE.md") && body.contains("popover><p>まだ履歴はありません</p>")
+        );
         fs::write(d.join("TIMELINE.md"), "# TIMELINE\n\n- 決めた <b>\n").unwrap();
         let body = get(&d, "/").body;
         assert!(body.contains("popover><h1>TIMELINE</h1>\n<ul>\n<li>決めた &lt;b&gt;</li>"));
         fs::remove_file(d.join("TIMELINE.md")).unwrap();
-        assert!(!get(&d, "/").body.contains("popover"));
+        assert!(!get(&d, "/").body.contains("id=\"timeline\""));
         let _ = fs::remove_dir_all(&d);
     }
 

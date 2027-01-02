@@ -49,7 +49,7 @@ pub fn lookup_candidates(roots: &[String]) -> Vec<String> {
     out
 }
 
-/// `~/.memm`。プロジェクトと DB の置き場。
+/// `~/.memm`。プロジェクトと、設定の置き場。
 fn base_dir() -> PathBuf {
     dirs::home_dir()
         .expect("Cannot determine home directory")

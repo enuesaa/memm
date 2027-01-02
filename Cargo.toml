@@ -11,7 +11,6 @@ nix = { version = "0.32", features = ["signal", "term"] }
 dirs = "6"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-rusqlite = { version = "0.32", features = ["bundled"] }
 unicode-width = "0.2"
 portable-pty = "0.9"
 vt100 = "0.16"

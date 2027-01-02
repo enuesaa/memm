@@ -18,7 +18,7 @@ pub const DIM: Color = Color::Rgb(0x7F, 0x84, 0x8E);
 /// 警告。ACCENT と見分けられるように橙に寄せる
 pub const WARN: Color = Color::Rgb(0xD1, 0x9A, 0x66);
 pub const ERROR: Color = Color::Rgb(0xE0, 0x6C, 0x75);
-/// 文書の見出し。本文の太字と見分けるためのもの
+/// 文書の見出しと、要点の印。本文の太字と見分けるためのもの
 pub const HEADING: Color = Color::Rgb(0x7A, 0xB4, 0xEE);
 /// 文の中のコード
 pub const CODE: Color = Color::Rgb(0x8F, 0xC7, 0xC0);
