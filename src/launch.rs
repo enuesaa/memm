@@ -228,7 +228,7 @@ impl Talk {
         );
         Some(command(&cmdline, None, dir, project).map(|mut cmd| {
             if cfg.agent_name() == "claude" {
-                cmd.args(["--settings", ANSWER_HOOK]);
+                cmd.args(["--settings", RUN_SETTINGS]);
             }
             cmd.arg(prompt);
             cmd
@@ -306,9 +306,10 @@ pub fn record_talk(project: &str, action: &str) {
     }
 }
 
-/// 返事が終わったら ANSWER_ENV のファイルに書かせる、Claude Code のフック。利用者の設定には足されるだけ。
-const ANSWER_HOOK: &str =
-    r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"cat > \"$MEMM_ANSWER\""}]}]}}"#;
+/// 途中の表示を減らし、返事が終わったら ANSWER_ENV のファイルに書かせる、Claude Code の設定。利用者の設定には足されるだけ。
+const RUN_SETTINGS: &str = r#"{"viewMode":"focus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"cat > \"$MEMM_ANSWER\""}]}]}}"#;
+/// 途中の表示を減らす、Claude Code の設定。コマンドに足すので、空白を入れない
+const FOCUS: &str = r#"{"viewMode":"focus"}"#;
 const ANSWER_ENV: &str = "MEMM_ANSWER";
 
 /// 返事を書かせるファイル。同時に動かすものは、`tag` で分ける。
@@ -395,7 +396,10 @@ pub fn choose(stage: &mut impl term::Stage) -> Option<Talk> {
 
 fn talk_for(next: ui::Next) -> Talk {
     match next {
-        ui::Next::Recreate => discussion(true),
+        ui::Next::Recreate(action) => Talk {
+            recreate: true,
+            ..chosen(action)
+        },
         ui::Next::Action(action) => chosen(action),
     }
 }
@@ -423,8 +427,13 @@ fn run_talk(
         return run_quiet(view, cmd?, talk);
     }
     let mut run = |cmd: Command| converse_once(view, cmd, Some(&talk.name), || false);
-    let new = cfg.agent_cmd("new")?;
     let agent = cfg.agent_name();
+    // 相談は、前のやり取りも読み返すので減らさない
+    let quieter = |cmdline: String| match agent == "claude" && talk.name != DISCUSS {
+        true => format!("{cmdline} --settings {FOCUS}"),
+        false => cmdline,
+    };
+    let new = cfg.agent_cmd("new")?;
     let db = Db::open()?;
     let kept = talk.name == DISCUSS || talk.name == APPLY;
     let session = match kept && !talk.recreate {
@@ -439,7 +448,12 @@ fn run_talk(
             continuation((&new, &resume), agent, &session, last.as_deref(), talk)
     {
         let started = Instant::now();
-        let ended = run(command(&cmdline, message.as_deref(), dir, project)?)?;
+        let ended = run(command(
+            &quieter(cmdline),
+            message.as_deref(),
+            dir,
+            project,
+        )?)?;
         // すぐに失敗したら、続けられる会話がないとみなす
         let failed = matches!(&ended, Ended::Exited(code) if *code != 0);
         if !failed || started.elapsed() >= Duration::from_secs(3) {
@@ -454,7 +468,7 @@ fn run_talk(
         db.set_session(project, &talk.name, agent, &id)?;
     }
     let prompt = format!("README.md を読んでください。\n\n{}", talk.request());
-    let cmdline = new.replace(SESSION, &id);
+    let cmdline = quieter(new.replace(SESSION, &id));
     run(command(&cmdline, Some(&prompt), dir, project)?)
 }
 
@@ -508,8 +522,8 @@ mod tests {
         assert_eq!(read("[]").as_deref(), Some("a"));
         assert_eq!(read("[{}]"), None);
         assert_eq!(parse_answer(r#"{"last_assis"#), None);
-        assert!(serde_json::from_str::<Value>(ANSWER_HOOK).is_ok());
-        assert!(ANSWER_HOOK.contains(ANSWER_ENV));
+        assert!(serde_json::from_str::<Value>(RUN_SETTINGS).is_ok());
+        assert!(RUN_SETTINGS.contains(ANSWER_ENV));
     }
 
     #[test]

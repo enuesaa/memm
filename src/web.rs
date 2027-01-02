@@ -12,6 +12,7 @@ use crate::frontmatter;
 use pulldown_cmark::{Event, Options, Parser};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::UNIX_EPOCH;
 use tiny_http::Method;
@@ -19,8 +20,8 @@ use tiny_http::Method;
 /// 待ち受けるポート。開発サーバーがよく使う番号(3000, 8080 など)と、
 /// OS が自動で割り当てる範囲(Linux は 32768 から、macOS は 49152 から)を避けている。
 const PORT: u16 = 28417;
-/// ビューアーで文書を見せているか
-static OPEN: AtomicBool = AtomicBool::new(false);
+/// ビューアーの URL。見せていなければ空
+static URL: OnceLock<String> = OnceLock::new();
 /// ビューアーから、memm を終わらせるように頼まれたか
 static EXIT: AtomicBool = AtomicBool::new(false);
 
@@ -101,8 +102,7 @@ pub fn serve(dir: &Path, project: &str) -> Result<(), String> {
                         respond(rq, &site);
                     }
                 });
-                OPEN.store(true, SeqCst);
-                open_browser(&format!("http://127.0.0.1:{p}/"));
+                let _ = URL.set(format!("http://127.0.0.1:{p}/"));
                 return Ok(());
             }
             Err(e) => last_err = e.to_string(),
@@ -114,7 +114,14 @@ pub fn serve(dir: &Path, project: &str) -> Result<(), String> {
 }
 
 pub fn is_open() -> bool {
-    OPEN.load(SeqCst)
+    URL.get().is_some()
+}
+
+/// ブラウザで開く。
+pub fn browse() {
+    if let Some(url) = URL.get() {
+        open_browser(url);
+    }
 }
 
 fn request_exit() {

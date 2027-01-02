@@ -1,6 +1,6 @@
-//! memm の画面。左に細いメニュー、右にエージェントを置く。文書と返事は、選んだ間だけ右に出す。
+//! memm の画面。上に1行のメニュー、下にエージェントを置く。文書とほかの action は、選んだ間だけ下に出す。
 //!
-//! キーは右に送る。memm が受け取るのは、メニューに移る `←` と、終わる `Ctrl-C`、`Ctrl-]` の次のキーだけ。
+//! キーは下に送る。memm が受け取るのは、メニューに移る `←` `→` と、終わる `Ctrl-C`、`Ctrl-]` の次のキーだけ。
 
 mod agent;
 mod docs;
@@ -8,7 +8,7 @@ mod keys;
 mod markdown;
 mod screen;
 
-use crate::action::{self, APPLY, Action, DISCUSS, REFINE};
+use crate::action::{self, APPLY, Action, DISCUSS};
 use crate::launch;
 use crate::term::{self, Prompt};
 use crate::theme::{self, ACCENT, DIM, DONE, SUB, TEXT, WARN};
@@ -26,18 +26,15 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::{cursor, execute, queue, terminal};
 use ratatui::layout::{Margin, Position, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use std::io::{Stderr, Write, stderr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 
-/// メニューの幅。右端の線を含む
-const MENU: u16 = 19;
-/// メニューの項目より上の行数
-const HEAD: u16 = 1;
-/// これより狭い端末では、メニューを使うときだけ出す
-const WIDE: u16 = 80;
+/// メニューの行数。下の1行は空ける
+const MENU: u16 = 2;
 /// 文書の1行の幅の上限。長すぎると読みにくい
 const LINE: u16 = 100;
 /// 擬似端末の大きさの下限。小さすぎると、全角文字を置けない
@@ -117,32 +114,32 @@ fn discard_input() {
     let _ = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
 }
 
-/// メニューの項目。右には、いつも選んでいる項目の中身を出す。
+/// メニューの項目。下には、いつも選んでいる項目の中身を出す。
 #[derive(Clone, Debug, PartialEq)]
 enum Item {
+    /// プロジェクトの名前。下に、たまに使うものを並べる
+    Home,
     /// 今の会話か、次にすることの一覧
     Talk,
-    /// 新しい相談
-    New,
-    File(String),
     Action(&'static str),
-    Exit,
 }
 
 /// キーを受け取る側。
 #[derive(Clone, Copy, PartialEq)]
 enum Side {
     Menu,
-    Right,
+    Body,
 }
 
-/// 右に出すもの。
+/// 下に出すもの。
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
     Talk,
     /// 裏で動かしている action の画面
     Beside,
-    Docs,
+    Home,
+    /// まだ何もない。相談の画面を出すと、前の結果に見えてしまう
+    Nothing,
 }
 
 /// 相談を止めずに、裏で動かせる action。
@@ -184,20 +181,52 @@ enum Input {
     End(Ended),
 }
 
-/// メニューと右の範囲。狭い端末では、メニューを使う間だけ右に重ねる。
-fn split(area: Rect, menu: bool) -> (Option<Rect>, Rect) {
-    let wide = area.width >= WIDE;
-    let width = MENU.min(area.width);
-    let left = (wide || menu).then_some(Rect { width, ..area });
-    let right = match wide {
-        true => Rect {
-            x: area.x + width,
-            width: area.width - width,
-            ..area
-        },
-        false => area,
+/// 上のメニューと、その下の範囲。
+fn split(area: Rect) -> (Rect, Rect) {
+    let height = MENU.min(area.height);
+    let body = Rect {
+        y: area.y + height,
+        height: area.height - height,
+        ..area
     };
-    (left, right)
+    (Rect { height, ..area }, body)
+}
+
+/// プロジェクトの名前を選んだときに並べるもの。
+#[derive(Clone, Copy, PartialEq)]
+enum Chore {
+    /// 文書をブラウザで開く
+    Docs,
+    /// 前の相談を忘れて、新しく始める
+    Renew,
+    Exit,
+}
+
+/// 一覧の幅
+const LIST: u16 = 20;
+
+/// プロジェクトの名前を選んだときの、左の一覧と、右の文書。
+fn split_home(body: Rect) -> (Rect, Rect) {
+    let area = body.inner(Margin::new(0, 1.min(body.height / 2)));
+    let width = LIST.min(area.width);
+    let docs = Rect {
+        x: body.x + width,
+        width: body.width - width,
+        ..body
+    };
+    (Rect { width, ..area }, docs_inner(docs))
+}
+
+/// 枠。周りを空けて、真ん中に置く。端末が小さければ、中の広さを優先する。
+fn frame(body: Rect) -> Rect {
+    let margin = |size: u16, enough: u16| (size / 8).min(size.saturating_sub(enough) / 2);
+    body.inner(Margin::new(margin(body.width, 82), margin(body.height, 26)))
+}
+
+/// 枠の内側。
+fn in_frame(body: Rect) -> Rect {
+    let frame = frame(body);
+    frame.inner(Margin::new(1.min(frame.width / 2), 1.min(frame.height / 2)))
 }
 
 pub struct View {
@@ -212,10 +241,12 @@ pub struct View {
     project: String,
     item: Item,
     side: Side,
+    /// `chores` のうち、選んでいるもの
+    chore: Chore,
     /// `Ctrl-]` の次のキーを待っている
     prefix: bool,
-    /// 一度押した項目。もう一度押すと実行する
-    asked: Option<Item>,
+    /// `:apply` を空にしたか。次は、続きからではなく新しく始める
+    emptied: bool,
     /// マウスのボタンを押し始めた側。離すまで、同じ側に送る
     grabbed: Option<Side>,
     checked: Instant,
@@ -255,9 +286,10 @@ impl View {
             docs: Docs::new(dir),
             project: project.to_string(),
             item: Item::Talk,
-            side: Side::Right,
+            side: Side::Body,
+            chore: Chore::Exit,
             prefix: false,
-            asked: None,
+            emptied: false,
             grabbed: None,
             checked: Instant::now(),
             checked_beside: Instant::now(),
@@ -276,11 +308,10 @@ impl View {
         let prog = cmd.get_program().to_string_lossy().into_owned();
         let failed = |e: String| format!("Failed to run '{prog}': {e}");
         self.failure.clear();
-        self.asked = None;
-        let size = self.size().map_err(text)?;
-        self.agent = Some(Agent::spawn(cmd, size).map_err(failed)?);
         self.talk = talk.map(String::from);
-        self.sync();
+        let size = self.size(self.talk_is_framed()).map_err(text)?;
+        self.agent = Some(Agent::spawn(cmd, size).map_err(failed)?);
+        self.select(self.item.clone());
         let ended = self.watch(stop).map_err(|e| failed(e.to_string()));
         self.talk = None;
         if let Some(agent) = self.agent.take()
@@ -291,63 +322,81 @@ impl View {
         ended
     }
 
-    fn areas(&self) -> std::io::Result<(Option<Rect>, Rect)> {
+    fn areas(&self) -> std::io::Result<(Rect, Rect)> {
         let area = Rect::from((Position::ORIGIN, self.term.size()?));
-        Ok(split(area, self.side == Side::Menu))
+        Ok(split(area))
     }
 
-    /// エージェントの画面の (行数, 桁数)。何を見ていても変えない。
-    fn size(&self) -> std::io::Result<(u16, u16)> {
-        let right = self.areas()?.1;
-        Ok((right.height.max(MIN.0), right.width.max(MIN.1)))
+    /// エージェントの画面の (行数, 桁数)。枠を消しても変えない。
+    fn size(&self, framed: bool) -> std::io::Result<(u16, u16)> {
+        let (_, body) = self.areas()?;
+        let area = if framed { in_frame(body) } else { body };
+        Ok((area.height.max(MIN.0), area.width.max(MIN.1)))
     }
 
-    /// メニューの行。None は空行。
-    fn rows(&self) -> Vec<Option<Item>> {
-        let mut rows = vec![None, Some(Item::Talk)];
-        // 同じものを2か所に出さない
-        if !web::is_open() {
-            let files = self.docs.names().map(|n| Some(Item::File(n.to_string())));
-            rows.extend(files);
+    /// 相談は、いつでもすぐに話せるように、枠で囲まない。
+    fn talk_is_framed(&self) -> bool {
+        self.talk.as_deref().is_some_and(|talk| talk != DISCUSS)
+    }
+
+    fn framed(&self) -> bool {
+        match &self.item {
+            Item::Talk => self.talk_is_framed(),
+            Item::Action(name) => *name != DISCUSS,
+            _ => false,
         }
-        rows.push(None);
-        rows.extend(self.jobs.iter().map(|j| Some(Item::Action(j.name))));
-        rows.push(Some(Item::New));
-        // 相談と実行は、片方から、もう片方に移る
-        rows.push(Some(Item::Action(match self.talk.as_deref() {
-            None | Some(DISCUSS) => APPLY,
-            Some(_) => DISCUSS,
-        })));
-        rows.extend([None, Some(Item::Exit)]);
-        rows
+    }
+
+    /// メニューの項目。左から並べる。今の会話も、その action の場所に置く。
+    fn items(&self) -> Vec<Item> {
+        let talk = self.talk.as_deref().unwrap_or(DISCUSS);
+        let place = |name: &'static str| match name == talk {
+            true => Item::Talk,
+            false => Item::Action(name),
+        };
+        let mut items = vec![Item::Home, place(DISCUSS)];
+        items.extend(self.jobs.iter().map(|j| place(j.name)));
+        items.push(place(APPLY));
+        items
+    }
+
+    /// プロジェクトの名前を選んだときの一覧。
+    fn chores(&self) -> Vec<Chore> {
+        let docs = web::is_open().then_some(Chore::Docs);
+        let talking = self.agent.is_some() && self.talk.is_some();
+        let renew = talking.then_some(Chore::Renew);
+        docs.into_iter().chain(renew).chain([Chore::Exit]).collect()
     }
 
     fn shown(&self) -> Shown {
         match &self.item {
-            Item::File(_) => Shown::Docs,
+            Item::Home => Shown::Home,
             Item::Action(name) if self.beside(name).is_some() => Shown::Beside,
-            _ => Shown::Talk,
+            Item::Talk => Shown::Talk,
+            _ => Shown::Nothing,
         }
     }
 
-    /// 選んでいる項目に、文書を合わせる。項目がなくなっていれば、会話に戻る。
-    fn sync(&mut self) {
-        if !self.rows().contains(&Some(self.item.clone())) {
-            self.item = Item::Talk;
-        }
-        if let Item::File(name) = &self.item {
-            self.docs.show(name);
-        }
-    }
-
+    /// 項目がなくなっていれば、会話に戻る。
     fn select(&mut self, item: Item) {
-        self.item = item;
-        self.sync();
+        self.item = match self.items().contains(&item) {
+            true => item,
+            false => Item::Talk,
+        };
+        // 枠があるものは、枠を選ぶところから。ほかは、すぐに入力できる
+        self.side = match self.item {
+            Item::Talk if !self.talk_is_framed() => Side::Body,
+            _ => Side::Menu,
+        };
+        // Enter だけで、相談を忘れてしまわないようにする
+        self.chore = match web::is_open() {
+            true => Chore::Docs,
+            false => Chore::Exit,
+        };
     }
 
     fn back_to_talk(&mut self) {
-        self.item = Item::Talk;
-        self.side = Side::Right;
+        self.select(Item::Talk);
     }
 
     fn beside(&self, name: &str) -> Option<&Beside> {
@@ -365,7 +414,7 @@ impl View {
     /// 相談を止めずに始める。
     fn start_beside(&mut self, name: &str) -> std::io::Result<()> {
         self.close_beside(name);
-        let size = self.size()?;
+        let size = self.size(true)?;
         let Some(job) = self.jobs.iter().find(|j| j.name == name) else {
             return Ok(());
         };
@@ -462,11 +511,7 @@ impl View {
             return false;
         }
         self.checked = Instant::now();
-        let changed = self.docs.refresh();
-        if changed {
-            self.sync();
-        }
-        changed
+        self.docs.refresh()
     }
 
     fn watch(&mut self, mut stop: impl FnMut() -> bool) -> std::io::Result<Ended> {
@@ -518,7 +563,7 @@ impl View {
         Ok(match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key)?,
             Event::Mouse(mouse) => self.on_mouse(mouse)?,
-            Event::Paste(text) if self.side == Side::Right => self.pass(Input::Paste(text)),
+            Event::Paste(text) if self.side == Side::Body => self.pass(Input::Paste(text)),
             Event::FocusGained => Input::Focus(true),
             Event::FocusLost => Input::Focus(false),
             _ => Input::None,
@@ -534,13 +579,12 @@ impl View {
                     feed(&mut beside.agent, input);
                 }
             }
-            Shown::Docs => {}
+            Shown::Home | Shown::Nothing => {}
         }
         Input::None
     }
 
     fn on_key(&mut self, key: KeyEvent) -> std::io::Result<Input> {
-        let asked = self.asked.take();
         let is_prefix = is_prefix(&key, self.guard.enhanced);
         if !self.prefix && is_prefix {
             self.prefix = true;
@@ -551,10 +595,15 @@ impl View {
                 KeyCode::Char('x') => self.stop(),
                 KeyCode::Char('q') => Input::End(Ended::Quit),
                 // 普段は memm が受け取るので、エージェントに送る手段を残す
-                _ if is_prefix || key.code == KeyCode::Left || is_ctrl_c(&key) => match self.side {
-                    Side::Right => self.pass(Input::Key(key)),
-                    Side::Menu => Input::None,
-                },
+                _ if is_prefix
+                    || matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Esc)
+                    || is_ctrl_c(&key) =>
+                {
+                    match self.side {
+                        Side::Body => self.pass(Input::Key(key)),
+                        Side::Menu => Input::None,
+                    }
+                }
                 _ => Input::None,
             });
         }
@@ -562,56 +611,68 @@ impl View {
         if is_ctrl_c(&key) {
             return Ok(Input::End(Ended::Quit));
         }
-        if self.side == Side::Menu {
-            return self.on_menu_key(key.code, asked);
-        }
-        if key.code == KeyCode::Left && key.modifiers.is_empty() {
-            self.side = Side::Menu;
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right) {
+            let items = self.items();
+            let at = items.iter().position(|i| *i == self.item).unwrap_or(0);
+            let next = match key.code {
+                KeyCode::Left => at.saturating_sub(1),
+                _ => (at + 1).min(items.len() - 1),
+            };
+            if next != at {
+                self.select(items[next].clone());
+            }
             return Ok(Input::None);
         }
-        if self.shown() == Shown::Docs {
-            return self.on_docs_key(key.code);
+        if self.side == Side::Menu {
+            return self.on_menu_key(key.code);
+        }
+        if self.framed() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            self.side = Side::Menu;
+            return Ok(Input::None);
         }
         Ok(self.pass(Input::Key(key)))
     }
 
-    fn on_menu_key(&mut self, code: KeyCode, asked: Option<Item>) -> std::io::Result<Input> {
-        let items: Vec<Item> = self.rows().into_iter().flatten().collect();
-        let at = items.iter().position(|i| *i == self.item).unwrap_or(0);
+    fn on_menu_key(&mut self, code: KeyCode) -> std::io::Result<Input> {
+        if self.item == Item::Home && self.on_home_key(code) {
+            return Ok(Input::None);
+        }
         match code {
-            KeyCode::Up => self.select(items[at.saturating_sub(1)].clone()),
-            KeyCode::Down => self.select(items[(at + 1).min(items.len() - 1)].clone()),
-            // 中身を見るだけで、何も始めない
-            KeyCode::Right => match (&self.item, self.shown()) {
-                (Item::New | Item::Action(_) | Item::Exit, Shown::Talk) => {}
-                _ => self.side = Side::Right,
-            },
-            KeyCode::Enter => return self.activate(asked),
-            KeyCode::Esc => self.back_to_talk(),
+            // 始めていなければ、会話に戻る
+            KeyCode::Esc if !matches!(self.shown(), Shown::Talk | Shown::Beside) => {
+                self.back_to_talk();
+            }
+            KeyCode::Enter => return self.activate(),
+            // 日本語入力のままだと、全角の空白が届く
+            KeyCode::Char(' ' | '\u{3000}') => return Ok(self.empty()),
             KeyCode::Char('x') => return Ok(self.stop()),
             _ => {}
         }
         Ok(Input::None)
     }
 
-    fn on_docs_key(&mut self, code: KeyCode) -> std::io::Result<Input> {
-        let effect = match code {
-            KeyCode::Enter => self.docs.enter(),
-            _ => {
-                match code {
-                    KeyCode::Up => self.docs.step(false),
-                    KeyCode::Down => self.docs.step(true),
-                    KeyCode::PageUp => self.docs.turn(false),
-                    KeyCode::PageDown | KeyCode::Char(' ') => self.docs.turn(true),
-                    KeyCode::Home => self.docs.scroll(isize::MIN),
-                    KeyCode::End => self.docs.scroll(isize::MAX),
-                    KeyCode::Esc => self.side = Side::Menu,
-                    _ => {}
-                }
-                None
+    /// 上下で一覧を選び、Space で文書を送る。
+    fn on_home_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Up | KeyCode::Down => {
+                let chores = self.chores();
+                let at = chores.iter().position(|c| *c == self.chore).unwrap_or(0);
+                let next = match code {
+                    KeyCode::Up => at.saturating_sub(1),
+                    _ => (at + 1).min(chores.len() - 1),
+                };
+                self.chore = chores[next];
             }
-        };
-        self.perform(effect)
+            KeyCode::PageUp => self.docs.turn(false),
+            KeyCode::PageDown => self.docs.turn(true),
+            // 戻るキーを知らなくても読み直せるように、最後まで来たら先頭に戻る
+            KeyCode::Char(' ' | '\u{3000}') if self.docs.at_end() => self.docs.scroll(isize::MIN),
+            KeyCode::Char(' ' | '\u{3000}') => self.docs.turn(true),
+            KeyCode::Home => self.docs.scroll(isize::MIN),
+            KeyCode::End => self.docs.scroll(isize::MAX),
+            _ => return false,
+        }
+        true
     }
 
     /// 見ているものを止める。会話なら、次にすることを選ばせる。
@@ -626,38 +687,48 @@ impl View {
         Input::None
     }
 
-    /// 選んでいる項目を押す。取り返しにくいものは、押し間違いに備えて2回目で実行する。
-    fn activate(&mut self, asked: Option<Item>) -> std::io::Result<Input> {
-        let name = match &self.item {
-            Item::Exit => return Ok(Input::End(Ended::Quit)),
-            Item::New => {
-                // 前の会話には戻れない
-                let talking = matches!(self.talk.as_deref(), Some(DISCUSS | APPLY));
-                if talking && asked.as_ref() == Some(&Item::New) {
+    /// 選んでいる項目を押す。会話があれば中に入り、まだなければ始める。
+    fn activate(&mut self) -> std::io::Result<Input> {
+        match self.item {
+            Item::Home => match self.chore {
+                Chore::Docs => web::browse(),
+                Chore::Renew => {
+                    let discuss = action::find(DISCUSS).expect("ACTIONS にある");
                     self.back_to_talk();
-                    return Ok(Input::End(Ended::Stopped(Some(Next::Recreate))));
+                    return Ok(Input::End(Ended::Stopped(Some(Next::Recreate(discuss)))));
                 }
-                self.asked = talking.then_some(Item::New);
-                return Ok(Input::None);
-            }
-            Item::Action(name) => *name,
+                Chore::Exit => return Ok(Input::End(Ended::Quit)),
+            },
+            Item::Action(name) if self.beside(name).is_none() => return self.start(name),
+            _ => self.side = Side::Body,
+        }
+        Ok(Input::None)
+    }
+
+    /// 選んでいる項目を、始める前の空に戻せるか。
+    fn can_empty(&self) -> bool {
+        match self.item {
+            _ if self.side == Side::Body => false,
+            Item::Action(name) => self.beside(name).is_some_and(|b| b.done || b.dead),
+            Item::Talk => self.agent.is_some() && self.talk_is_framed(),
+            _ => false,
+        }
+    }
+
+    fn empty(&mut self) -> Input {
+        match self.item {
+            _ if !self.can_empty() => {}
+            Item::Action(name) => self.close_beside(name),
+            // 相談に戻し、空になった枠を見せておく
             _ => {
-                self.side = Side::Right;
-                return Ok(Input::None);
+                if let Some(discuss) = self.runnable(DISCUSS) {
+                    self.emptied = true;
+                    self.item = Item::Action(APPLY);
+                    return Input::End(Ended::Stopped(Some(Next::Action(discuss))));
+                }
             }
-        };
-        let working = self.beside(name).filter(|b| !b.dead);
-        if working.is_some_and(|b| !b.done) {
-            self.side = Side::Right;
-            return Ok(Input::None);
         }
-        // やり直すと、前の会話は消える
-        let careful = name == APPLY || working.is_some();
-        if careful && self.runnable(name).is_some() && asked.as_ref() != Some(&self.item) {
-            self.asked = Some(self.item.clone());
-            return Ok(Input::None);
-        }
-        self.start(name)
+        Input::None
     }
 
     /// action を実行する。やり取りをしないものは、相談を止めずに裏で動かす。
@@ -666,7 +737,11 @@ impl View {
             Some(_) if !action::is_command(name) => self.start_beside(name)?,
             Some(action) => {
                 self.back_to_talk();
-                return Ok(Input::End(Ended::Stopped(Some(Next::Action(action)))));
+                let next = match name == APPLY && std::mem::take(&mut self.emptied) {
+                    true => Next::Recreate(action),
+                    false => Next::Action(action),
+                };
+                return Ok(Input::End(Ended::Stopped(Some(next))));
             }
             None => {}
         }
@@ -674,47 +749,26 @@ impl View {
     }
 
     /// 実行できるのは、相談の間だけ。ほかの会話からは、相談に戻れる。
-    /// 裏で動かすのは1つまで。書き換えている途中の文書を、ほかの action に読ませない。
+    /// 同時に動かす action は1つまで。書き換えている途中のファイルを、ほかの action に読ませない。
     fn runnable(&self, name: &str) -> Option<Action> {
         self.agent.as_ref()?;
         let ready = match self.talk.as_deref()? {
-            DISCUSS => {
-                let busy = self.beside.iter().find(|b| !b.dead && !b.done);
-                let busy = busy.map(|b| b.name);
-                match name {
-                    DISCUSS => false,
-                    APPLY => busy != Some(REFINE),
-                    _ => busy.is_none(),
-                }
-            }
+            DISCUSS => name != DISCUSS && self.beside.iter().all(|b| b.dead || b.done),
             _ => name == DISCUSS,
         };
         ready.then(|| action::find(name)).flatten()
     }
 
-    fn perform(&mut self, effect: Option<Effect>) -> std::io::Result<Input> {
-        match effect {
-            Some(effect) => hand_over(effect),
-            None => {
-                // リンクで、ほかの文書に移ったかもしれない
-                if let Item::File(_) = &self.item {
-                    self.item = Item::File(self.docs.page().to_string());
-                }
-            }
-        }
-        Ok(Input::None)
-    }
-
     fn on_mouse(&mut self, mouse: MouseEvent) -> std::io::Result<Input> {
-        let (menu, right) = self.areas()?;
+        let (menu, body) = self.areas()?;
         let at = Position::new(mouse.column, mouse.row);
         let down = matches!(mouse.kind, MouseEventKind::Down(_));
         if down {
             self.grabbed = None;
         }
-        let over = match menu.filter(|area| area.contains(at)) {
-            Some(_) => Side::Menu,
-            None => Side::Right,
+        let over = match menu.contains(at) {
+            true => Side::Menu,
+            false => Side::Body,
         };
         let side = self.grabbed.unwrap_or(over);
         match mouse.kind {
@@ -723,107 +777,155 @@ impl View {
             _ => {}
         }
         if side == Side::Menu {
-            let Some(area) = menu.filter(|_| down) else {
+            if !down {
                 return Ok(Input::None);
-            };
-            let asked = self.asked.take();
-            let (rows, from) = self.visible_rows(area.height);
-            let line = (mouse.row - area.y).checked_sub(HEAD).map(usize::from);
-            let hit = line.and_then(|line| rows.get(from + line).cloned());
-            return match hit.flatten() {
+            }
+            let places = self.places(menu.width);
+            let hit = places.into_iter().find(|(_, _, x, width)| {
+                mouse.row == menu.y && (*x..x + width).contains(&mouse.column)
+            });
+            return match hit.map(|(item, ..)| item) {
+                // もう一度押すと、Enter と同じ
+                Some(item) if item == self.item && self.side == Side::Menu => self.activate(),
                 Some(item) => {
-                    self.side = Side::Menu;
-                    let again = self.item == item;
                     self.select(item);
-                    // 終わっていれば、1回目は読むだけにする
-                    if !again && self.beside_shown().is_some_and(|b| b.done) {
-                        return Ok(Input::None);
-                    }
-                    self.activate(asked)
+                    Ok(Input::None)
                 }
                 None => Ok(Input::None),
             };
         }
-        if down {
-            self.asked = None;
-            self.side = Side::Right;
+        let (list, page) = split_home(body);
+        if self.shown() == Shown::Home && down && mouse.column < list.right() {
+            let row = mouse.row.checked_sub(list.y).map(usize::from);
+            if let Some(chore) = row.and_then(|row| self.chores().into_iter().nth(row)) {
+                self.chore = chore;
+                return self.activate();
+            }
+            return Ok(Input::None);
         }
-        if self.shown() != Shown::Docs {
-            return Ok(self.pass(Input::Mouse(mouse, right)));
+        if self.shown() == Shown::Nothing {
+            return Ok(Input::None);
         }
-        let at = inside(&mouse, docs_inner(right));
+        // 枠の外の余白
+        if down && self.framed() && !frame(body).contains(at) {
+            return Ok(Input::None);
+        }
+        if self.shown() != Shown::Home {
+            if down {
+                self.side = Side::Body;
+            }
+            let area = if self.framed() { in_frame(body) } else { body };
+            return Ok(self.pass(Input::Mouse(mouse, area)));
+        }
+        let at = inside(&mouse, page);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => self.docs.mouse_down(at),
             MouseEventKind::Drag(MouseButton::Left) => self.docs.mouse_drag(at),
             MouseEventKind::Up(MouseButton::Left) => {
-                let effect = self.docs.mouse_up();
-                return self.perform(effect);
+                if let Some(effect) = self.docs.mouse_up() {
+                    hand_over(effect);
+                }
             }
             _ => self.docs.scroll(wheel(&mouse)),
         }
         Ok(Input::None)
     }
 
-    /// メニューの行と、見せ始める位置。低い端末でも、選んでいる項目が見えるようにする。
-    fn visible_rows(&self, height: u16) -> (Vec<Option<Item>>, usize) {
-        let rows = self.rows();
-        let at = rows.iter().position(|r| r.as_ref() == Some(&self.item));
-        let from = (at.unwrap_or(0) + 1).saturating_sub(height.saturating_sub(HEAD) as usize);
-        (rows, from)
+    /// 見せる項目の (名前, 位置, 幅)。
+    /// 印が出ても、並びが動かないようにする。入りきらなければ、選んでいる項目まで送る。
+    fn places(&self, width: u16) -> Vec<(Item, String, u16, u16)> {
+        let mut sized: Vec<(Item, String, u16)> = (self.items().into_iter())
+            .map(|item| {
+                let label = self.label(&item).0;
+                let mark = match &item {
+                    Item::Action(name) if self.jobs.iter().any(|j| j.name == *name) => 2,
+                    _ => 0,
+                };
+                let size = label.width() + mark;
+                (item, label, size as u16 + 3)
+            })
+            .collect();
+        // 入りきらなければ、まずプロジェクトの名前を縮める
+        let others: u16 = sized[1..].iter().map(|(.., w)| w).sum();
+        let room = width.saturating_sub(others + 3).max(8);
+        sized[0].1 = term::truncate_width(&sized[0].1, room as usize);
+        sized[0].2 = sized[0].1.width() as u16 + 3;
+        let at = sized.iter().position(|(item, ..)| *item == self.item);
+        let at = at.unwrap_or(0);
+        let fits = |from: &usize| sized[*from..=at].iter().map(|(.., w)| w).sum::<u16>() <= width;
+        let from = (0..=at).find(fits).unwrap_or(at);
+        let mut x = 0;
+        let places = sized.into_iter().skip(from).map(|(item, label, w)| {
+            x += w;
+            (item, label, x - w, w)
+        });
+        places.collect()
     }
 
-    fn menu(&self, height: u16) -> Vec<Line<'static>> {
-        let color = if self.prefix { ACCENT } else { TEXT };
-        let width = MENU as usize - 4;
-        let project = term::truncate_width(&self.project, width + 2);
-        let mut lines = vec![Line::styled(format!(" {project}"), theme::bold(color))];
-        let (rows, from) = self.visible_rows(height);
-        for row in rows.into_iter().skip(from) {
-            let Some(item) = row else {
-                lines.push(Line::default());
-                continue;
-            };
+    fn menu(&self, width: u16) -> Line<'static> {
+        let mut spans = vec![];
+        for (item, label, _, width) in self.places(width) {
             let here = item == self.item;
-            let (label, mark) = self.label(&item);
+            let mark = self.label(&item).1;
             let idle = match &item {
-                Item::New => !matches!(self.talk.as_deref(), Some(DISCUSS | APPLY)),
                 Item::Action(name) => self.runnable(name).is_none() && mark.content.is_empty(),
                 _ => false,
             };
-            let style = match (here, self.side) {
-                _ if self.asked.as_ref() == Some(&item) => theme::bold(WARN),
-                (true, Side::Menu) => theme::bold(ACCENT),
-                (true, Side::Right) => theme::bold(TEXT),
+            let style = match &item {
+                _ if here => theme::bold(ACCENT),
+                Item::Home => theme::bold(if self.prefix { ACCENT } else { TEXT }),
                 _ => theme::fg(if idle { DIM } else { SUB }),
             };
-            let label = match self.asked.as_ref() == Some(&item) {
-                true => "really?".to_string(),
-                false => term::truncate_width(&term::plain(&label), width - 2),
+            let head = match here {
+                true => Span::styled(" ❯ ", theme::bold(ACCENT)),
+                false => Span::raw("   "),
             };
-            let head = match (here, self.side) {
-                (true, Side::Menu) => Span::styled(" ❯ ", theme::bold(ACCENT)),
-                (true, Side::Right) => Span::styled(" ❯ ", theme::fg(DIM)),
-                _ => Span::raw("   "),
-            };
-            lines.push(Line::from(vec![head, Span::styled(label, style), mark]));
+            let used = head.width() + label.width() + mark.width();
+            let rest = " ".repeat((width as usize).saturating_sub(used));
+            spans.extend([head, Span::styled(label, style), mark, Span::raw(rest)]);
         }
-        lines
+        Line::from(spans)
+    }
+
+    /// 枠か文書の右上に出す、今押せるキー。
+    fn hint(&self) -> &'static str {
+        match self.item {
+            Item::Home if self.docs.overflows() => "Space: scroll",
+            _ if !self.framed() => "",
+            _ if self.side == Side::Body => "Esc: menu",
+            _ if self.can_empty() => "Space: empty",
+            Item::Action(name) if self.beside(name).is_none() && self.runnable(name).is_some() => {
+                "Enter: run"
+            }
+            _ => "",
+        }
+    }
+
+    /// プロジェクトの名前を選んだときの、下の一覧。
+    fn home(&self) -> Vec<Line<'static>> {
+        let row = |chore| {
+            let name = match chore {
+                Chore::Docs => "open web UI".to_string(),
+                Chore::Renew => format!("{DISCUSS} (renew)"),
+                Chore::Exit => "exit".to_string(),
+            };
+            match chore == self.chore {
+                true => Line::styled(format!(" ❯ {name}"), theme::bold(ACCENT)),
+                false => Line::styled(format!("   {name}"), theme::fg(SUB)),
+            }
+        };
+        self.chores().into_iter().map(row).collect()
     }
 
     /// 項目の名前と、後ろに付ける印。
     fn label(&self, item: &Item) -> (String, Span<'static>) {
         let none = Span::raw("");
         match item {
+            Item::Home => (term::plain(&self.project), none),
             Item::Talk => {
                 let talk = self.talk.as_deref().unwrap_or(DISCUSS);
                 (action::label(talk), none)
             }
-            Item::File(name) => {
-                let name = name.strip_suffix(".md").unwrap_or(name);
-                (name.to_string(), none)
-            }
-            Item::New => (":renew".to_string(), none),
-            Item::Exit => ("exit".to_string(), none),
             Item::Action(name) => {
                 let mark = match self.beside(name) {
                     Some(beside) if beside.dead => Span::styled(" !", theme::bold(WARN)),
@@ -838,17 +940,23 @@ impl View {
 
     fn draw<P: Prompt>(&mut self, prompt: Option<&P>) -> std::io::Result<()> {
         self.term.autoresize()?;
-        let (menu, right) = self.areas()?;
-        let (rows, cols) = self.size()?;
+        let (menu, body) = self.areas()?;
+        let (rows, cols) = self.size(self.talk_is_framed())?;
         if let Some(agent) = &mut self.agent {
             agent.resize(rows, cols);
         }
+        let (rows, cols) = self.size(true)?;
         for beside in self.beside.iter_mut().filter(|b| !b.dead) {
             beside.agent.resize(rows, cols);
         }
-        self.docs.resize(docs_inner(right));
-        let lines = menu.map(|area| self.menu(area.height));
+        let (list, page) = split_home(body);
+        self.docs.resize(page);
+        let line = self.menu(menu.width);
         let on_menu = self.side == Side::Menu;
+        let framed = self.framed();
+        let hint = Line::styled(self.hint(), theme::fg(ACCENT)).right_aligned();
+        let area = if framed { in_frame(body) } else { body };
+        let home = (self.item == Item::Home).then(|| self.home());
         let shown = self.shown();
         let agent = match shown {
             Shown::Talk => self.agent.as_ref(),
@@ -856,14 +964,14 @@ impl View {
                 let shown = |b: &&Beside| self.item == Item::Action(b.name);
                 self.beside.iter().find(shown).map(|b| &b.agent)
             }
-            Shown::Docs => None,
+            Shown::Home | Shown::Nothing => None,
         };
         let screen = agent.map(|a| a.parser.screen());
         let prompt = prompt.filter(|_| shown == Shown::Talk);
-        let asking = right.inner(Margin::new(2.min(right.width / 2), 1.min(right.height / 2)));
+        let asking = body.inner(Margin::new(2.min(body.width / 2), 1.min(body.height / 2)));
         let (caret, visible) = match (screen, prompt) {
             _ if on_menu => (None, false),
-            (Some(screen), _) => (screen::caret(screen, right), !screen.hide_cursor()),
+            (Some(screen), _) => (screen::caret(screen, area), !screen.hide_cursor()),
             (None, Some(prompt)) => {
                 let at = prompt.cursor(asking.width);
                 let at = at.map(|(x, y)| Position::new(asking.x + x, asking.y + y));
@@ -876,23 +984,34 @@ impl View {
         queue!(stderr(), terminal::BeginSynchronizedUpdate)?;
         self.term.draw(|f| {
             if let Some(screen) = screen {
-                screen::render(screen, right, f.buffer_mut());
+                screen::render(screen, area, f.buffer_mut());
             } else if let Some(prompt) = prompt {
                 let height = asking.height.min(prompt.height() as u16);
                 let area = Rect { height, ..asking };
                 let lines = prompt.lines(area.width, area.height);
                 f.render_widget(Paragraph::new(lines), area);
-            } else if shown == Shown::Docs {
-                docs.render(docs_inner(right), f.buffer_mut(), !on_menu);
+            } else if let Some(home) = home {
+                f.render_widget(Paragraph::new(home), list);
+                docs.render(page, f.buffer_mut());
+                let above = Rect {
+                    y: body.y,
+                    height: 1,
+                    ..page
+                };
+                f.render_widget(&hint, above.intersection(body));
             }
-            if let (Some(area), Some(lines)) = (menu, lines) {
+            f.render_widget(Paragraph::new(line), menu);
+            if framed {
                 let color = if on_menu { ACCENT } else { DIM };
-                let line = Block::new()
-                    .borders(Borders::RIGHT)
-                    .border_style(theme::fg(color));
-                // 狭い端末では、右に重なっている
-                f.render_widget(Clear, area);
-                f.render_widget(Paragraph::new(lines).block(line), area);
+                let block = Block::bordered().border_style(theme::fg(color));
+                let frame = frame(body);
+                f.render_widget(block, frame);
+                let above = Rect {
+                    y: frame.y.saturating_sub(1),
+                    height: 1,
+                    ..frame
+                };
+                f.render_widget(hint, above.intersection(f.area()));
             }
             screen::fill_wide(f.buffer_mut());
             if let Some(at) = caret.filter(|_| visible) {
@@ -907,7 +1026,6 @@ impl View {
     }
 
     fn ask_inside<P: Prompt>(&mut self, prompt: &mut P) -> std::io::Result<Option<P::Output>> {
-        self.asked = None;
         self.back_to_talk();
         let mut dirty = true;
         loop {
@@ -981,7 +1099,7 @@ fn feed(agent: &mut Agent, input: Input) {
     }
 }
 
-/// 右の側で聞く。
+/// 下の側で聞く。
 impl term::Stage for View {
     fn ask<P: Prompt>(&mut self, mut prompt: P) -> Option<P::Output> {
         self.ask_inside(&mut prompt).ok()?
@@ -1106,17 +1224,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_menu_covers_the_agent_only_when_narrow() {
-        let wide = Rect::new(0, 0, 160, 40);
-        let (menu, right) = split(wide, false);
-        assert_eq!(menu, Some(Rect::new(0, 0, MENU, 40)));
-        assert_eq!(right, Rect::new(MENU, 0, 160 - MENU, 40));
-        assert_eq!(split(wide, true), (menu, right));
-        let narrow = Rect::new(0, 0, 60, 40);
-        assert_eq!(split(narrow, false), (None, narrow));
-        assert_eq!(split(narrow, true).1, narrow);
+    fn the_menu_sits_above_the_agent() {
+        let (menu, body) = split(Rect::new(0, 0, 100, 40));
+        assert_eq!(menu, Rect::new(0, 0, 100, 2));
+        assert_eq!(body, Rect::new(0, 2, 100, 38));
         // 大きさがなくても止まらない
-        docs_inner(split(Rect::new(0, 0, 0, 0), true).1);
+        split_home(split(Rect::new(0, 0, 0, 0)).1);
+        in_frame(Rect::new(0, 0, 0, 0));
+        // 広ければ周りを空け、狭ければ空けない
+        assert_eq!(
+            in_frame(Rect::new(0, 2, 200, 48)),
+            Rect::new(26, 9, 148, 34)
+        );
+        assert_eq!(in_frame(Rect::new(0, 2, 80, 22)), Rect::new(1, 3, 78, 20));
+        assert_eq!(split(Rect::new(0, 0, 9, 1)).1.height, 0);
     }
 
     #[test]

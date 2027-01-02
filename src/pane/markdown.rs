@@ -53,44 +53,6 @@ fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
-/// `##` ごとに分ける。最初の要素は、最初の `##` より前の部分で、見出しを持たない。
-pub fn sections(text: &str) -> Vec<(Option<String>, &str)> {
-    let mut heads: Vec<(String, std::ops::Range<usize>)> = vec![];
-    let (mut depth, mut inside) = (0, false);
-    for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
-        match ev {
-            Event::Start(tag) => {
-                if depth == 0
-                    && let Tag::Heading {
-                        level: HeadingLevel::H2,
-                        ..
-                    } = tag
-                {
-                    heads.push((String::new(), range));
-                    inside = true;
-                }
-                depth += 1;
-            }
-            Event::End(_) => {
-                depth -= 1;
-                inside &= depth > 0;
-            }
-            Event::Text(s) | Event::Code(s) if inside => {
-                heads.last_mut().expect("見出しの中").0.push_str(&s);
-            }
-            _ => {}
-        }
-    }
-    let ends = heads.iter().skip(1).map(|(_, r)| r.start);
-    let ends: Vec<usize> = ends.chain([text.len()]).collect();
-    let first = heads.first().map_or(text.len(), |(_, r)| r.start);
-    let mut out = vec![(None, &text[..first])];
-    for ((title, range), end) in heads.into_iter().zip(ends) {
-        out.push((Some(title), &text[range.end..end]));
-    }
-    out
-}
-
 pub fn render(text: &str, width: usize) -> Rendered {
     let mut b = Builder {
         width: width.max(8),
@@ -544,16 +506,5 @@ mod tests {
     fn html_and_control_characters_are_shown_as_text() {
         assert_eq!(lines("<script>x</script>", 40), ["<script>x</script>"]);
         assert!(!lines("a\x1b[2Jb", 40)[0].contains('\x1b'));
-    }
-
-    #[test]
-    fn sections_ignore_headings_in_code() {
-        let text = "前\n\n## 一\n\n```\n## 違う\n```\n\n## 二 `x`\nb\n";
-        let got = sections(text);
-        let titles: Vec<_> = got.iter().map(|(t, _)| t.as_deref()).collect();
-        assert_eq!(titles, [None, Some("一"), Some("二 x")]);
-        assert!(got[1].1.contains("## 違う"));
-        assert_eq!(got[2].1.trim(), "b");
-        assert_eq!(sections("").len(), 1);
     }
 }

@@ -171,8 +171,8 @@ fn ask(label: &str, input: Input) -> Option<String> {
 
 pub enum Next {
     Action(Action),
-    /// 前の相談を忘れて、新しい相談を始める
-    Recreate,
+    /// 前の会話を忘れて、新しく始める
+    Recreate(Action),
 }
 
 /// プロジェクトを開いたときと、会話を止めた後に、次にすることを選ばせる。None は終了。
@@ -183,23 +183,10 @@ pub fn select_next(stage: &mut impl term::Stage) -> Option<Next> {
         (item, Some(Next::Action(a)))
     };
     let fixed = |name, about, next| (picker::Item::new(name, "", about), next);
-    let (discuss, others): (Vec<_>, Vec<_>) = action::ACTIONS
-        .into_iter()
-        .partition(|a| a.name == action::DISCUSS);
-    let (apply, others): (Vec<_>, Vec<_>) =
-        others.into_iter().partition(|a| a.name == action::APPLY);
-
-    let mut rows: Vec<_> = discuss.into_iter().map(row).collect();
-    rows.push(fixed(
-        "discuss --recreate",
-        "新しく相談する",
-        Some(Next::Recreate),
-    ));
-    let second = rows.len();
-    rows.extend(others.into_iter().map(row));
-    let third = rows.len();
+    // メニューと同じ並びにする
+    let mut rows: Vec<_> = action::ACTIONS.into_iter().map(row).collect();
+    let (second, third) = (1, rows.len());
     rows.push(fixed("exit", "", None));
-    rows.extend(apply.into_iter().map(row));
     // めったに選ばないもの
     for (item, _) in &mut rows[third..] {
         item.dim = true;
