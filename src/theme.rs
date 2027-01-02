@@ -18,8 +18,14 @@ pub const DIM: Color = Color::Rgb(0x7F, 0x84, 0x8E);
 /// 警告。ACCENT と見分けられるように橙に寄せる
 pub const WARN: Color = Color::Rgb(0xD1, 0x9A, 0x66);
 pub const ERROR: Color = Color::Rgb(0xE0, 0x6C, 0x75);
-/// コードの背景
+/// 文書の見出し。本文の太字と見分けるためのもの
+pub const HEADING: Color = Color::Rgb(0x7A, 0xB4, 0xEE);
+/// 文の中のコード
+pub const CODE: Color = Color::Rgb(0x8F, 0xC7, 0xC0);
+/// コードのまとまりの背景
 pub const CODE_BG: Color = Color::Rgb(0x2C, 0x31, 0x3A);
+/// メニューの行の背景。下の画面と見分けるためのもの。文字が読みやすいように暗くする
+pub const MENU_BG: Color = Color::Rgb(0x18, 0x18, 0x18);
 
 pub fn fg(color: Color) -> Style {
     Style::new().fg(color)

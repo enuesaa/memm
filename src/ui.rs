@@ -169,18 +169,12 @@ fn ask(label: &str, input: Input) -> Option<String> {
     answer
 }
 
-pub enum Next {
-    Action(Action),
-    /// 前の会話を忘れて、新しく始める
-    Recreate(Action),
-}
-
 /// プロジェクトを開いたときと、会話を止めた後に、次にすることを選ばせる。None は終了。
 /// 相談、`:` の付く action、そのほかの3つに分けて並べる。
-pub fn select_next(stage: &mut impl term::Stage) -> Option<Next> {
+pub fn select_next(stage: &mut impl term::Stage) -> Option<Action> {
     let row = |a: Action| {
         let item = picker::Item::new(&action::label(a.name), "", a.description);
-        (item, Some(Next::Action(a)))
+        (item, Some(a))
     };
     let fixed = |name, about, next| (picker::Item::new(name, "", about), next);
     // メニューと同じ並びにする

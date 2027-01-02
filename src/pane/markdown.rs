@@ -1,7 +1,7 @@
 //! Markdown を、端末の幅に合わせた行にする。
 
 use crate::term::plain;
-use crate::theme::{self, CODE_BG, DIM, SUB, TEXT};
+use crate::theme::{self, CODE, CODE_BG, DIM, DONE, HEADING, SUB, TEXT};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -67,7 +67,7 @@ pub fn render(text: &str, width: usize) -> Rendered {
 
 /// 箇条書きや引用の、行の頭に付くもの。
 struct Prefix {
-    first: Option<String>,
+    first: Option<(String, Style)>,
     rest: String,
 }
 
@@ -86,6 +86,8 @@ struct Builder {
     lists: Vec<Option<u64>>,
     /// 次の行の前に空行を入れる
     gap: bool,
+    /// すぐ前が段落
+    after_text: bool,
     styles: Vec<Style>,
     link: Option<usize>,
     code: Option<String>,
@@ -96,7 +98,7 @@ impl Builder {
     fn style(&self) -> Style {
         self.styles
             .iter()
-            .fold(theme::fg(TEXT), |all, style| all.patch(*style))
+            .fold(theme::fg(SUB), |all, style| all.patch(*style))
     }
 
     fn push(&mut self, text: &str, style: Style) {
@@ -118,7 +120,7 @@ impl Builder {
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
                 self.push(s.trim_end_matches('\n'), self.style());
             }
-            Event::Code(s) => self.push(&s, self.style().fg(SUB).bg(CODE_BG)),
+            Event::Code(s) => self.push(&s, self.style().fg(CODE)),
             Event::SoftBreak => {
                 // 日本語の途中の改行は、空白にしない
                 let last = self.line.last().and_then(|p| p.text.chars().last());
@@ -133,8 +135,13 @@ impl Builder {
                 self.gap = true;
             }
             Event::TaskListMarker(done) => {
-                let (mark, color) = if done { ("☑ ", DIM) } else { ("☐ ", TEXT) };
-                self.push(mark, theme::fg(color));
+                let (mark, color) = if done { ("✓ ", DONE) } else { ("☐ ", TEXT) };
+                let numbered = self.lists.last().is_some_and(Option::is_some);
+                match self.prefixes.last_mut() {
+                    // 印を2つ並べずに、箇条書きの点と入れ替える
+                    Some(item) if !numbered => item.first = Some((mark.into(), theme::fg(color))),
+                    _ => self.push(mark, theme::fg(color)),
+                }
             }
             _ => {}
         }
@@ -144,11 +151,16 @@ impl Builder {
         match tag {
             Tag::Heading { level, .. } => {
                 self.flush();
+                let chapter = level <= HeadingLevel::H2;
+                // 章の切れ目は、段落の切れ目より広く空ける
+                if chapter && self.gap {
+                    self.out.rows.push(Row::default());
+                }
                 self.gap = !self.out.rows.is_empty();
-                self.styles.push(theme::bold(match level {
-                    HeadingLevel::H1 | HeadingLevel::H2 => TEXT,
-                    _ => SUB,
-                }));
+                self.styles.push(match chapter {
+                    true => theme::bold(HEADING),
+                    false => theme::fg(HEADING),
+                });
             }
             Tag::BlockQuote(_) => {
                 self.flush();
@@ -164,6 +176,10 @@ impl Builder {
             Tag::HtmlBlock | Tag::Paragraph => self.flush(),
             Tag::List(number) => {
                 self.flush();
+                // 前置きの文に付ける
+                if self.after_text && self.lists.is_empty() {
+                    self.gap = false;
+                }
                 self.lists.push(number);
             }
             Tag::Item => {
@@ -177,10 +193,11 @@ impl Builder {
                 };
                 self.prefixes.push(Prefix {
                     rest: " ".repeat(mark.width()),
-                    first: Some(mark),
+                    first: Some((mark, theme::fg(DIM))),
                 });
             }
-            Tag::Strong => self.styles.push(Style::new().add_modifier(Modifier::BOLD)),
+            // 本文より明るくして、大事なところを目立たせる
+            Tag::Strong => self.styles.push(theme::bold(TEXT)),
             Tag::Emphasis => self
                 .styles
                 .push(Style::new().add_modifier(Modifier::ITALIC)),
@@ -191,8 +208,11 @@ impl Builder {
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                 self.link = Some(self.out.links.len());
                 self.out.links.push(dest_url.to_string());
-                self.styles
-                    .push(Style::new().add_modifier(Modifier::UNDERLINED));
+                // 文書の中へのリンクは、読みやすさを優先して下線を引かない
+                self.styles.push(match dest_url.starts_with('#') {
+                    true => theme::fg(TEXT),
+                    false => theme::fg(TEXT).add_modifier(Modifier::UNDERLINED),
+                });
             }
             Tag::Table(_) => {
                 self.flush();
@@ -209,30 +229,40 @@ impl Builder {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Heading(level) => {
+            TagEnd::Heading(_) => {
                 let title: String = self.line.iter().map(|p| p.text.as_str()).collect();
                 // 空行を入れた後の位置を覚える
                 let row = self.out.rows.len() + usize::from(self.gap);
                 self.out.headings.push((title, row));
                 self.flush();
                 self.styles.pop();
-                self.gap = level <= HeadingLevel::H2;
+                // 下の本文に付ける
+                self.gap = false;
             }
             TagEnd::Paragraph | TagEnd::HtmlBlock => {
                 self.flush();
                 self.gap = true;
+                self.after_text = true;
             }
             TagEnd::BlockQuote(_) => {
                 self.flush();
                 self.prefixes.pop();
                 self.gap = true;
+                self.after_text = false;
             }
             TagEnd::CodeBlock => {
                 let code = self.code.take().unwrap_or_default();
                 let style = theme::fg(SUB).bg(CODE_BG);
                 for line in code.trim_end_matches('\n').split('\n') {
                     let line = plain(&line.replace('\t', "    "));
-                    self.emit(split_columns(&line, self.room(), style));
+                    let room = self.room();
+                    let mut lines = split_columns(&line, room, style);
+                    // 右端まで塗って、1つのまとまりに見せる。折り返しの途中には、コピーに混ざるので足さない
+                    if let Some(line) = lines.last_mut() {
+                        let used: usize = line.iter().map(Piece::width).sum();
+                        line.push(Piece::new(" ".repeat(room.saturating_sub(used)), style));
+                    }
+                    self.emit(lines);
                 }
                 self.gap = true;
             }
@@ -240,6 +270,7 @@ impl Builder {
                 self.flush();
                 self.lists.pop();
                 self.gap = self.lists.is_empty();
+                self.after_text = false;
             }
             TagEnd::Item => {
                 self.flush();
@@ -284,13 +315,15 @@ impl Builder {
 
     /// 1つの行を折り返したものを足す。
     fn emit(&mut self, lines: Vec<Vec<Piece>>) {
+        self.after_text = false;
         if std::mem::take(&mut self.gap) && !self.out.rows.is_empty() {
             self.out.rows.push(Row::default());
         }
         for (i, line) in lines.into_iter().enumerate() {
             let heads = self.prefixes.iter_mut().map(|p| {
-                let head = p.first.take().unwrap_or_else(|| p.rest.clone());
-                Piece::new(head, theme::fg(DIM))
+                let rest = || (p.rest.clone(), theme::fg(DIM));
+                let (head, style) = p.first.take().unwrap_or_else(rest);
+                Piece::new(head, style)
             });
             let mut pieces: Vec<Piece> = heads.collect();
             pieces.extend(line);
@@ -410,10 +443,17 @@ fn table_rows(table: Table, room: usize) -> Vec<Vec<Piece>> {
         *widest -= 1;
     }
     let mut out = vec![];
-    for (n, row) in table.rows.into_iter().enumerate() {
-        let cells: Vec<Vec<Vec<Piece>>> = (0..count)
-            .map(|i| wrap(row.get(i).map_or(&[][..], |c| c), widths[i]))
-            .collect();
+    let wrapped = |row: Vec<Vec<Piece>>| -> Vec<Vec<Vec<Piece>>> {
+        let cell = |i: usize| wrap(row.get(i).map_or(&[][..], |c| c), widths[i]);
+        (0..count).map(cell).collect()
+    };
+    let rows: Vec<_> = table.rows.into_iter().map(wrapped).collect();
+    // 折り返した行があれば、行の境目が分かるように間を空ける
+    let loose = rows.iter().skip(1).flatten().any(|cell| cell.len() > 1);
+    for (n, cells) in rows.into_iter().enumerate() {
+        if loose && n > 1 {
+            out.push(vec![]);
+        }
         let height = cells.iter().map(Vec::len).max().unwrap_or(0);
         for y in 0..height {
             let mut line = vec![];
@@ -423,7 +463,7 @@ fn table_rows(table: Table, room: usize) -> Vec<Vec<Piece>> {
                     used += piece.width();
                     let mut piece = piece.clone();
                     if n == 0 {
-                        piece.style = piece.style.add_modifier(Modifier::BOLD);
+                        piece.style = piece.style.patch(theme::bold(TEXT));
                     }
                     line.push(piece);
                 }
@@ -453,23 +493,31 @@ mod tests {
 
     #[test]
     fn blocks_are_separated_and_lists_are_tight() {
-        let text = "# 題\n\n本文\n\n- a\n  - b\n- [x] c\n\n1. x\n2. y\n\n> 引用\n";
+        let text = "# 題\n\n本文\n\n- a\n  - b\n- [x] c\n- [ ] d\n\n1. x\n2. [x] y\n\n> 引用\n";
         assert_eq!(
             lines(text, 40),
             [
                 "題",
-                "",
                 "本文",
-                "",
                 "• a",
                 "  • b",
-                "• ☑ c",
+                "✓ c",
+                "☐ d",
                 "",
                 "1. x",
-                "2. y",
+                "2. ✓ y",
                 "",
                 "│ 引用"
             ]
+        );
+    }
+
+    #[test]
+    fn chapters_are_further_apart_than_paragraphs() {
+        let text = "## 章\n\n一\n\n二\n\n## 次\n\n### 節\n\n三\n\n### 節\n";
+        assert_eq!(
+            lines(text, 40),
+            ["章", "一", "", "二", "", "", "次", "", "節", "三", "", "節"]
         );
     }
 
@@ -500,6 +548,30 @@ mod tests {
         assert_eq!(linked.unwrap().text, "行く");
         assert_eq!(r.headings, [("先".to_string(), 2)]);
         assert_eq!(r.rows[2].text(), "先");
+    }
+
+    #[test]
+    fn table_rows_are_spaced_only_when_some_wrap() {
+        let text = "|a|b|\n|-|-|\n|1|aaaa bbbb|\n|2|c|\n";
+        assert_eq!(lines(text, 40).len(), 4);
+        let narrow = lines(text, 8);
+        assert_eq!(narrow[2..], ["1  aaaa", "   bbbb", "", "2  c"]);
+    }
+
+    #[test]
+    fn only_links_that_leave_the_page_are_underlined() {
+        let underlined = |text: &str| {
+            let r = render(text, 40);
+            let piece = r.rows[0].pieces.iter().find(|p| p.link.is_some()).unwrap();
+            piece.style.add_modifier.contains(Modifier::UNDERLINED)
+        };
+        assert!(underlined("[外](https://example.com)") && !underlined("[中](#先)"));
+    }
+
+    #[test]
+    fn code_blocks_are_filled_to_the_edge() {
+        let rows = render("```\na\n\nbb\n```\n", 10).rows;
+        assert!(rows.len() == 3 && rows.iter().all(|r| r.text().width() == 10));
     }
 
     #[test]

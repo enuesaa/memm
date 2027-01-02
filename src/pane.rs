@@ -11,8 +11,7 @@ mod screen;
 use crate::action::{self, APPLY, Action, DISCUSS};
 use crate::launch;
 use crate::term::{self, Prompt};
-use crate::theme::{self, ACCENT, DIM, DONE, SUB, TEXT, WARN};
-use crate::ui::Next;
+use crate::theme::{self, ACCENT, DIM, DONE, MENU_BG, SUB, TEXT, WARN};
 use crate::web;
 use agent::Agent;
 use docs::{Docs, Effect};
@@ -25,16 +24,22 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::{cursor, execute, queue, terminal};
 use ratatui::layout::{Margin, Position, Rect};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 use std::io::{Stderr, Write, stderr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
+/// 動いている間、順に出す印。どの環境でも1桁の幅になる点字を使う
+const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// メニューの行数。下の1行は空ける
 const MENU: u16 = 2;
+/// メニューの項目の名前の周りに空ける幅。前に1桁、後ろに印(` ✓`)と次の項目までの間
+const AROUND: u16 = 5;
+const EXIT: &str = "EXIT";
 /// 文書の1行の幅の上限。長すぎると読みにくい
 const LINE: u16 = 100;
 /// 擬似端末の大きさの下限。小さすぎると、全角文字を置けない
@@ -51,7 +56,9 @@ pub enum Ended {
     /// 用が済んだので、memm が終わらせた
     Finished,
     /// 利用者が、画面の操作で止めた。続けてすることを選んでいれば、それも
-    Stopped(Option<Next>),
+    Stopped(Option<Action>),
+    /// 会話を全部忘れた。次の相談は、利用者が始めるまで待つ
+    Renewed,
     /// memm ごと終わらせる
     Quit,
 }
@@ -117,11 +124,15 @@ fn discard_input() {
 /// メニューの項目。下には、いつも選んでいる項目の中身を出す。
 #[derive(Clone, Debug, PartialEq)]
 enum Item {
-    /// プロジェクトの名前。下に、たまに使うものを並べる
+    /// プロジェクトの名前。下に文書を出す
     Home,
     /// 今の会話か、次にすることの一覧
     Talk,
     Action(&'static str),
+    /// 会話を全部忘れて、新しい相談を始める。文書は残す
+    Renew,
+    /// 文書の下に出す。メニューには並べない
+    Exit,
 }
 
 /// キーを受け取る側。
@@ -192,35 +203,47 @@ fn split(area: Rect) -> (Rect, Rect) {
     (Rect { height, ..area }, body)
 }
 
-/// プロジェクトの名前を選んだときに並べるもの。
-#[derive(Clone, Copy, PartialEq)]
-enum Chore {
-    /// 文書をブラウザで開く
-    Docs,
-    /// 前の相談を忘れて、新しく始める
-    Renew,
-    Exit,
+/// プロジェクトの名前を、見出しらしくする。`nextjs-update` なら `Nextjs Update`。
+fn title(name: &str) -> String {
+    let word = |word: &str| {
+        let mut chars = word.chars();
+        let first = chars.next().map(|c| c.to_uppercase().to_string());
+        first.unwrap_or_default() + chars.as_str()
+    };
+    let words = name.split('-').filter(|w| !w.is_empty()).map(word);
+    words.collect::<Vec<_>>().join(" ")
 }
 
-/// 一覧の幅
-const LIST: u16 = 20;
-
-/// プロジェクトの名前を選んだときの、左の一覧と、右の文書。
+/// 文書を出す範囲と、その下の `exit` の場所。左右はほかの項目の枠に揃える。
+/// 下は、メニューの下と同じ1行だけ空ける。
 fn split_home(body: Rect) -> (Rect, Rect) {
-    let area = body.inner(Margin::new(0, 1.min(body.height / 2)));
-    let width = LIST.min(area.width);
+    let frame = frame(body);
+    // 狭くて枠の周りを空けないときは、下も空けない
+    let bottom = frame.bottom().max(body.bottom().saturating_sub(1));
     let docs = Rect {
-        x: body.x + width,
-        width: body.width - width,
-        ..body
+        y: body.y,
+        height: bottom.saturating_sub(body.y + 1),
+        ..frame
     };
-    (Rect { width, ..area }, docs_inner(docs))
+    let exit = Rect {
+        y: docs.bottom(),
+        width: EXIT.len() as u16,
+        height: 1,
+        ..frame
+    };
+    (docs, exit.intersection(body))
 }
 
 /// 枠。周りを空けて、真ん中に置く。端末が小さければ、中の広さを優先する。
 fn frame(body: Rect) -> Rect {
     let margin = |size: u16, enough: u16| (size / 8).min(size.saturating_sub(enough) / 2);
     body.inner(Margin::new(margin(body.width, 82), margin(body.height, 26)))
+}
+
+fn border(color: Color) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::fg(color))
 }
 
 /// 枠の内側。
@@ -241,16 +264,16 @@ pub struct View {
     project: String,
     item: Item,
     side: Side,
-    /// `chores` のうち、選んでいるもの
-    chore: Chore,
     /// `Ctrl-]` の次のキーを待っている
     prefix: bool,
-    /// `:apply` を空にしたか。次は、続きからではなく新しく始める
-    emptied: bool,
+    /// 会話を忘れてから、まだ相談を始めていない
+    renewed: bool,
     /// マウスのボタンを押し始めた側。離すまで、同じ側に送る
     grabbed: Option<Side>,
     checked: Instant,
     checked_beside: Instant,
+    /// 動いている間を 0.1 秒ごとに数えたもの。印を回すのに使う
+    spin: usize,
     /// 失敗して終わったエージェントの、最後の画面。閉じた後に出す
     failure: String,
     /// 端末を戻すのは最後にする
@@ -287,12 +310,12 @@ impl View {
             project: project.to_string(),
             item: Item::Talk,
             side: Side::Body,
-            chore: Chore::Exit,
             prefix: false,
-            emptied: false,
+            renewed: false,
             grabbed: None,
             checked: Instant::now(),
             checked_beside: Instant::now(),
+            spin: 0,
             failure: String::new(),
             guard,
         })
@@ -309,6 +332,7 @@ impl View {
         let failed = |e: String| format!("Failed to run '{prog}': {e}");
         self.failure.clear();
         self.talk = talk.map(String::from);
+        self.renewed &= talk != Some(DISCUSS);
         let size = self.size(self.talk_is_framed()).map_err(text)?;
         self.agent = Some(Agent::spawn(cmd, size).map_err(failed)?);
         self.select(self.item.clone());
@@ -320,6 +344,36 @@ impl View {
             self.failure = agent.parser.screen().contents().trim_end().to_string();
         }
         ended
+    }
+
+    /// 相談を始めずに待つ。その間も、文書を見たり、ほかの action を実行したりできる。
+    pub fn wait(&mut self) -> Result<Ended, String> {
+        self.talk = Some(DISCUSS.to_string());
+        self.select(self.item.clone());
+        let mut dirty = true;
+        let ended = loop {
+            if dirty && let Err(e) = self.draw(None::<&NoPrompt>) {
+                break Err(text(e));
+            }
+            let heard = self.listen(|_, input| {
+                Ok(match input {
+                    Input::End(ended) => Some(ended),
+                    _ => None,
+                })
+            });
+            match heard {
+                Ok((_, Some(ended))) => break Ok(ended),
+                Ok((seen, None)) => dirty = seen,
+                Err(e) => break Err(text(e)),
+            }
+        };
+        self.talk = None;
+        ended
+    }
+
+    /// 相談を始めずに待っているか。
+    fn waiting(&self) -> bool {
+        self.renewed && self.agent.is_none() && self.talk.is_some()
     }
 
     fn areas(&self) -> std::io::Result<(Rect, Rect)> {
@@ -354,25 +408,22 @@ impl View {
             true => Item::Talk,
             false => Item::Action(name),
         };
-        let mut items = vec![Item::Home, place(DISCUSS)];
+        let mut items = vec![Item::Exit, Item::Home, place(DISCUSS)];
         items.extend(self.jobs.iter().map(|j| place(j.name)));
-        items.push(place(APPLY));
+        items.extend([place(APPLY), Item::Renew]);
         items
     }
 
-    /// プロジェクトの名前を選んだときの一覧。
-    fn chores(&self) -> Vec<Chore> {
-        let docs = web::is_open().then_some(Chore::Docs);
-        let talking = self.agent.is_some() && self.talk.is_some();
-        let renew = talking.then_some(Chore::Renew);
-        docs.into_iter().chain(renew).chain([Chore::Exit]).collect()
+    /// 忘れる会話があるか。
+    fn can_renew(&self) -> bool {
+        self.talk.is_some() && (self.agent.is_some() || !self.beside.is_empty())
     }
 
     fn shown(&self) -> Shown {
         match &self.item {
-            Item::Home => Shown::Home,
+            Item::Home | Item::Exit => Shown::Home,
             Item::Action(name) if self.beside(name).is_some() => Shown::Beside,
-            Item::Talk => Shown::Talk,
+            Item::Talk if !self.waiting() => Shown::Talk,
             _ => Shown::Nothing,
         }
     }
@@ -385,13 +436,8 @@ impl View {
         };
         // 枠があるものは、枠を選ぶところから。ほかは、すぐに入力できる
         self.side = match self.item {
-            Item::Talk if !self.talk_is_framed() => Side::Body,
+            Item::Talk if !self.talk_is_framed() && !self.waiting() => Side::Body,
             _ => Side::Menu,
-        };
-        // Enter だけで、相談を忘れてしまわないようにする
-        self.chore = match web::is_open() {
-            true => Chore::Docs,
-            false => Chore::Exit,
         };
     }
 
@@ -454,6 +500,11 @@ impl View {
             self.checked_beside = Instant::now();
         }
         let (mut seen, mut ended) = (false, vec![]);
+        if due && self.beside.iter().any(|b| !b.dead && !b.done) {
+            self.spin += 1;
+            // 目障りにならないように、0.2秒ごとに回す
+            seen = self.spin.is_multiple_of(2);
+        }
         for beside in self.beside.iter_mut().filter(|b| !b.dead) {
             let (news, closed) = beside.agent.pump()?;
             seen |= news;
@@ -634,42 +685,56 @@ impl View {
     }
 
     fn on_menu_key(&mut self, code: KeyCode) -> std::io::Result<Input> {
-        if self.item == Item::Home && self.on_home_key(code) {
+        if self.shown() == Shown::Home && self.on_home_key(code) {
             return Ok(Input::None);
         }
         match code {
+            KeyCode::Esc if self.shown() == Shown::Home => return Ok(Input::End(Ended::Quit)),
             // 始めていなければ、会話に戻る
             KeyCode::Esc if !matches!(self.shown(), Shown::Talk | Shown::Beside) => {
                 self.back_to_talk();
             }
+            KeyCode::Enter if self.can_empty() => return Ok(self.empty()),
+            // 動いている間は、押し間違えて止めないように何もしない
+            KeyCode::Enter if self.shown() == Shown::Beside => {}
             KeyCode::Enter => return self.activate(),
+            // 中に入らなくても、長い返事を読めるようにする。ホイールと同じ
+            KeyCode::Up if self.framed() => return self.wheel_frame(MouseEventKind::ScrollUp),
+            KeyCode::Down if self.framed() => return self.wheel_frame(MouseEventKind::ScrollDown),
             // 日本語入力のままだと、全角の空白が届く
-            KeyCode::Char(' ' | '\u{3000}') => return Ok(self.empty()),
+            KeyCode::Char(' ' | '\u{3000}') if self.shown() != Shown::Nothing => {
+                self.side = Side::Body;
+            }
             KeyCode::Char('x') => return Ok(self.stop()),
             _ => {}
         }
         Ok(Input::None)
     }
 
-    /// 上下で一覧を選び、Space で文書を送る。
+    /// 枠の中で、ホイールを1つ回したことにする。
+    fn wheel_frame(&mut self, kind: MouseEventKind) -> std::io::Result<Input> {
+        let area = in_frame(self.areas()?.1);
+        let mouse = MouseEvent {
+            kind,
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        Ok(self.pass(Input::Mouse(mouse, area)))
+    }
+
+    /// 文書を送る。上下は、ホイール1つ分。
     fn on_home_key(&mut self, code: KeyCode) -> bool {
         match code {
-            KeyCode::Up | KeyCode::Down => {
-                let chores = self.chores();
-                let at = chores.iter().position(|c| *c == self.chore).unwrap_or(0);
-                let next = match code {
-                    KeyCode::Up => at.saturating_sub(1),
-                    _ => (at + 1).min(chores.len() - 1),
-                };
-                self.chore = chores[next];
-            }
+            KeyCode::Up => self.docs.scroll(-3),
+            KeyCode::Down => self.docs.scroll(3),
             KeyCode::PageUp => self.docs.turn(false),
             KeyCode::PageDown => self.docs.turn(true),
             // 戻るキーを知らなくても読み直せるように、最後まで来たら先頭に戻る
-            KeyCode::Char(' ' | '\u{3000}') if self.docs.at_end() => self.docs.scroll(isize::MIN),
+            KeyCode::Char(' ' | '\u{3000}') if self.docs.at_end() => self.docs.jump(false),
             KeyCode::Char(' ' | '\u{3000}') => self.docs.turn(true),
-            KeyCode::Home => self.docs.scroll(isize::MIN),
-            KeyCode::End => self.docs.scroll(isize::MAX),
+            KeyCode::Home => self.docs.jump(false),
+            KeyCode::End => self.docs.jump(true),
             _ => return false,
         }
         true
@@ -690,19 +755,31 @@ impl View {
     /// 選んでいる項目を押す。会話があれば中に入り、まだなければ始める。
     fn activate(&mut self) -> std::io::Result<Input> {
         match self.item {
-            Item::Home => match self.chore {
-                Chore::Docs => web::browse(),
-                Chore::Renew => {
-                    let discuss = action::find(DISCUSS).expect("ACTIONS にある");
-                    self.back_to_talk();
-                    return Ok(Input::End(Ended::Stopped(Some(Next::Recreate(discuss)))));
+            Item::Home if web::is_open() => web::browse(),
+            Item::Renew if self.can_renew() => {
+                self.beside.drain(..).for_each(Beside::close);
+                for talk in [DISCUSS, APPLY] {
+                    launch::forget_talk(&self.project, talk);
                 }
-                Chore::Exit => return Ok(Input::End(Ended::Quit)),
-            },
+                self.renewed = true;
+                self.back_to_talk();
+                return Ok(Input::End(Ended::Renewed));
+            }
+            Item::Home | Item::Renew => {}
+            Item::Exit => return Ok(Input::End(Ended::Quit)),
+            Item::Talk if self.waiting() => return self.start(DISCUSS),
             Item::Action(name) if self.beside(name).is_none() => return self.start(name),
             _ => self.side = Side::Body,
         }
         Ok(Input::None)
+    }
+
+    /// 選んでいる項目を、今始められるか。
+    fn can_run(&self) -> bool {
+        let Item::Action(name) = self.item else {
+            return false;
+        };
+        self.beside(name).is_none() && self.runnable(name).is_some()
     }
 
     /// 選んでいる項目を、始める前の空に戻せるか。
@@ -722,9 +799,12 @@ impl View {
             // 相談に戻し、空になった枠を見せておく
             _ => {
                 if let Some(discuss) = self.runnable(DISCUSS) {
-                    self.emptied = true;
+                    launch::forget_talk(&self.project, APPLY);
                     self.item = Item::Action(APPLY);
-                    return Input::End(Ended::Stopped(Some(Next::Action(discuss))));
+                    if self.renewed {
+                        return Input::End(Ended::Renewed);
+                    }
+                    return Input::End(Ended::Stopped(Some(discuss)));
                 }
             }
         }
@@ -737,11 +817,7 @@ impl View {
             Some(_) if !action::is_command(name) => self.start_beside(name)?,
             Some(action) => {
                 self.back_to_talk();
-                let next = match name == APPLY && std::mem::take(&mut self.emptied) {
-                    true => Next::Recreate(action),
-                    false => Next::Action(action),
-                };
-                return Ok(Input::End(Ended::Stopped(Some(next))));
+                return Ok(Input::End(Ended::Stopped(Some(action))));
             }
             None => {}
         }
@@ -751,9 +827,11 @@ impl View {
     /// 実行できるのは、相談の間だけ。ほかの会話からは、相談に戻れる。
     /// 同時に動かす action は1つまで。書き換えている途中のファイルを、ほかの action に読ませない。
     fn runnable(&self, name: &str) -> Option<Action> {
-        self.agent.as_ref()?;
+        let free = self.beside.iter().all(|b| b.dead || b.done);
         let ready = match self.talk.as_deref()? {
-            DISCUSS => name != DISCUSS && self.beside.iter().all(|b| b.dead || b.done),
+            _ if self.waiting() => name == DISCUSS || free,
+            _ if self.agent.is_none() => false,
+            DISCUSS => name != DISCUSS && free,
             _ => name == DISCUSS,
         };
         ready.then(|| action::find(name)).flatten()
@@ -794,14 +872,15 @@ impl View {
                 None => Ok(Input::None),
             };
         }
-        let (list, page) = split_home(body);
-        if self.shown() == Shown::Home && down && mouse.column < list.right() {
-            let row = mouse.row.checked_sub(list.y).map(usize::from);
-            if let Some(chore) = row.and_then(|row| self.chores().into_iter().nth(row)) {
-                self.chore = chore;
-                return self.activate();
+        if self.shown() == Shown::Home && down {
+            let (docs, exit) = split_home(body);
+            if exit.contains(at) {
+                return Ok(Input::End(Ended::Quit));
             }
-            return Ok(Input::None);
+            if !docs.contains(at) {
+                return Ok(Input::None);
+            }
+            self.select(Item::Home);
         }
         if self.shown() == Shown::Nothing {
             return Ok(Input::None);
@@ -817,58 +896,71 @@ impl View {
             let area = if self.framed() { in_frame(body) } else { body };
             return Ok(self.pass(Input::Mouse(mouse, area)));
         }
-        let at = inside(&mouse, page);
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => self.docs.mouse_down(at),
-            MouseEventKind::Drag(MouseButton::Left) => self.docs.mouse_drag(at),
+            MouseEventKind::Down(MouseButton::Left) => self.docs.mouse_down(&mouse),
+            MouseEventKind::Drag(MouseButton::Left) => self.docs.mouse_drag(&mouse),
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(effect) = self.docs.mouse_up() {
                     hand_over(effect);
                 }
             }
-            _ => self.docs.scroll(wheel(&mouse)),
+            _ => self.docs.wheel(&mouse, wheel(&mouse)),
         }
         Ok(Input::None)
     }
 
     /// 見せる項目の (名前, 位置, 幅)。
-    /// 印が出ても、並びが動かないようにする。入りきらなければ、選んでいる項目まで送る。
+    /// 印の場所はどの項目にも空けて、間隔を揃え、印が出ても動かないようにする。入りきらなければ、選んでいる項目まで送る。
+    /// `renew` は、右端に寄せる。
     fn places(&self, width: u16) -> Vec<(Item, String, u16, u16)> {
         let mut sized: Vec<(Item, String, u16)> = (self.items().into_iter())
+            .filter(|item| *item != Item::Exit)
             .map(|item| {
                 let label = self.label(&item).0;
-                let mark = match &item {
-                    Item::Action(name) if self.jobs.iter().any(|j| j.name == *name) => 2,
-                    _ => 0,
+                let around = match item {
+                    Item::Renew => 2,
+                    _ => AROUND,
                 };
-                let size = label.width() + mark;
-                (item, label, size as u16 + 3)
+                let size = label.width() as u16 + around;
+                (item, label, size)
             })
             .collect();
         // 入りきらなければ、まずプロジェクトの名前を縮める
         let others: u16 = sized[1..].iter().map(|(.., w)| w).sum();
-        let room = width.saturating_sub(others + 3).max(8);
+        let room = width.saturating_sub(others + AROUND).max(8);
         sized[0].1 = term::truncate_width(&sized[0].1, room as usize);
-        sized[0].2 = sized[0].1.width() as u16 + 3;
+        sized[0].2 = sized[0].1.width() as u16 + AROUND;
         let at = sized.iter().position(|(item, ..)| *item == self.item);
         let at = at.unwrap_or(0);
         let fits = |from: &usize| sized[*from..=at].iter().map(|(.., w)| w).sum::<u16>() <= width;
         let from = (0..=at).find(fits).unwrap_or(at);
+        let spare = width.saturating_sub(sized[from..].iter().map(|(.., w)| w).sum());
         let mut x = 0;
         let places = sized.into_iter().skip(from).map(|(item, label, w)| {
+            if item == Item::Renew {
+                x += spare;
+            }
             x += w;
             (item, label, x - w, w)
         });
+        // 途中で切れる名前は出さない
+        let places =
+            places.filter(|(_, label, x, _)| *x == 0 || x + 1 + label.width() as u16 <= width);
         places.collect()
     }
 
     fn menu(&self, width: u16) -> Line<'static> {
         let mut spans = vec![];
-        for (item, label, _, width) in self.places(width) {
-            let here = item == self.item;
+        let mut end = 0;
+        for (item, label, x, width) in self.places(width) {
+            spans.push(Span::raw(" ".repeat((x - end) as usize)));
+            end = x + width;
+            // `exit` は、プロジェクトの名前の中にある
+            let here = item == self.item || (item == Item::Home && self.item == Item::Exit);
             let mark = self.label(&item).1;
             let idle = match &item {
                 Item::Action(name) => self.runnable(name).is_none() && mark.content.is_empty(),
+                Item::Renew => !self.can_renew(),
                 _ => false,
             };
             let style = match &item {
@@ -876,10 +968,7 @@ impl View {
                 Item::Home => theme::bold(if self.prefix { ACCENT } else { TEXT }),
                 _ => theme::fg(if idle { DIM } else { SUB }),
             };
-            let head = match here {
-                true => Span::styled(" ❯ ", theme::bold(ACCENT)),
-                false => Span::raw("   "),
-            };
+            let head = Span::raw(" ");
             let used = head.width() + label.width() + mark.width();
             let rest = " ".repeat((width as usize).saturating_sub(used));
             spans.extend([head, Span::styled(label, style), mark, Span::raw(rest)]);
@@ -887,41 +976,24 @@ impl View {
         Line::from(spans)
     }
 
-    /// 枠か文書の右上に出す、今押せるキー。
+    /// 枠の右上に出す、今押せるキー。
     fn hint(&self) -> &'static str {
         match self.item {
-            Item::Home if self.docs.overflows() => "Space: scroll",
             _ if !self.framed() => "",
             _ if self.side == Side::Body => "Esc: menu",
-            _ if self.can_empty() => "Space: empty",
-            Item::Action(name) if self.beside(name).is_none() && self.runnable(name).is_some() => {
-                "Enter: run"
-            }
+            _ if self.can_empty() => "Enter: empty",
+            _ if self.can_run() => "Enter: run",
             _ => "",
         }
-    }
-
-    /// プロジェクトの名前を選んだときの、下の一覧。
-    fn home(&self) -> Vec<Line<'static>> {
-        let row = |chore| {
-            let name = match chore {
-                Chore::Docs => "open web UI".to_string(),
-                Chore::Renew => format!("{DISCUSS} (renew)"),
-                Chore::Exit => "exit".to_string(),
-            };
-            match chore == self.chore {
-                true => Line::styled(format!(" ❯ {name}"), theme::bold(ACCENT)),
-                false => Line::styled(format!("   {name}"), theme::fg(SUB)),
-            }
-        };
-        self.chores().into_iter().map(row).collect()
     }
 
     /// 項目の名前と、後ろに付ける印。
     fn label(&self, item: &Item) -> (String, Span<'static>) {
         let none = Span::raw("");
         match item {
-            Item::Home => (term::plain(&self.project), none),
+            Item::Home => (title(&term::plain(&self.project)), none),
+            Item::Renew => ("renew".to_string(), none),
+            Item::Exit => (EXIT.to_string(), none),
             Item::Talk => {
                 let talk = self.talk.as_deref().unwrap_or(DISCUSS);
                 (action::label(talk), none)
@@ -930,7 +1002,10 @@ impl View {
                 let mark = match self.beside(name) {
                     Some(beside) if beside.dead => Span::styled(" !", theme::bold(WARN)),
                     Some(beside) if beside.done => Span::styled(" ✓", theme::fg(DONE)),
-                    Some(_) => Span::styled(" …", theme::bold(TEXT)),
+                    Some(_) => {
+                        let mark = SPIN[self.spin / 2 % SPIN.len()];
+                        Span::styled(format!(" {mark}"), theme::bold(TEXT))
+                    }
                     None => none,
                 };
                 (action::label(name), mark)
@@ -949,14 +1024,13 @@ impl View {
         for beside in self.beside.iter_mut().filter(|b| !b.dead) {
             beside.agent.resize(rows, cols);
         }
-        let (list, page) = split_home(body);
-        self.docs.resize(page);
+        let (docs_area, exit_area) = split_home(body);
+        self.docs.resize(docs_area);
         let line = self.menu(menu.width);
         let on_menu = self.side == Side::Menu;
         let framed = self.framed();
-        let hint = Line::styled(self.hint(), theme::fg(ACCENT)).right_aligned();
+        let hint = Line::styled(self.hint(), theme::bold(ACCENT)).right_aligned();
         let area = if framed { in_frame(body) } else { body };
-        let home = (self.item == Item::Home).then(|| self.home());
         let shown = self.shown();
         let agent = match shown {
             Shown::Talk => self.agent.as_ref(),
@@ -980,6 +1054,13 @@ impl View {
             _ => (None, false),
         };
         let docs = &self.docs;
+        let on_exit = self.item == Item::Exit;
+        let blank: &[&str] = match shown {
+            Shown::Nothing if framed => &["Not run yet"],
+            // 枠の右上にキーを出せないので、ここに出す
+            Shown::Nothing if self.item == Item::Talk => &["Not run yet", "Enter to run"],
+            _ => &[],
+        };
 
         queue!(stderr(), terminal::BeginSynchronizedUpdate)?;
         self.term.draw(|f| {
@@ -990,22 +1071,25 @@ impl View {
                 let area = Rect { height, ..asking };
                 let lines = prompt.lines(area.width, area.height);
                 f.render_widget(Paragraph::new(lines), area);
-            } else if let Some(home) = home {
-                f.render_widget(Paragraph::new(home), list);
-                docs.render(page, f.buffer_mut());
-                let above = Rect {
-                    y: body.y,
-                    height: 1,
-                    ..page
+            } else if shown == Shown::Home {
+                let chosen = web::is_open() && !on_exit;
+                docs.render(if chosen { ACCENT } else { DIM }, f.buffer_mut());
+                let style = match on_exit {
+                    true => theme::bold(ACCENT),
+                    false => theme::fg(SUB),
                 };
-                f.render_widget(&hint, above.intersection(body));
+                f.render_widget(Line::styled(EXIT, style), exit_area);
             }
-            f.render_widget(Paragraph::new(line), menu);
+            let bar = Rect {
+                height: 1.min(menu.height),
+                ..menu
+            };
+            let line = Paragraph::new(line).style(Style::new().bg(MENU_BG));
+            f.render_widget(line, bar);
             if framed {
-                let color = if on_menu { ACCENT } else { DIM };
-                let block = Block::bordered().border_style(theme::fg(color));
                 let frame = frame(body);
-                f.render_widget(block, frame);
+                let color = if on_menu { ACCENT } else { DIM };
+                f.render_widget(border(color), frame);
                 let above = Rect {
                     y: frame.y.saturating_sub(1),
                     height: 1,
@@ -1013,6 +1097,17 @@ impl View {
                 };
                 f.render_widget(hint, above.intersection(f.area()));
             }
+            let height = area.height.min(blank.len() as u16);
+            let middle = Rect {
+                y: area.y + (area.height - height) / 2,
+                height,
+                ..area
+            };
+            let lines: Vec<Line> = blank.iter().map(|line| Line::from(*line)).collect();
+            f.render_widget(
+                Paragraph::new(lines).style(theme::fg(DIM)).centered(),
+                middle,
+            );
             screen::fill_wide(f.buffer_mut());
             if let Some(at) = caret.filter(|_| visible) {
                 f.set_cursor_position(at);
@@ -1124,13 +1219,11 @@ impl Prompt for NoPrompt {
 }
 
 /// 文書の文字を置く範囲。
-fn docs_inner(area: Rect) -> Rect {
-    let margin = 2.min(area.width);
+fn docs_inner(frame: Rect) -> Rect {
+    let inner = frame.inner(Margin::new(3.min(frame.width / 2), 1.min(frame.height / 2)));
     Rect {
-        x: area.x + margin,
-        y: area.y + 1.min(area.height),
-        width: (area.width - margin).saturating_sub(2).min(LINE),
-        height: area.height.saturating_sub(1),
+        width: inner.width.min(LINE),
+        ..inner
     }
 }
 
@@ -1230,6 +1323,9 @@ mod tests {
         assert_eq!(body, Rect::new(0, 2, 100, 38));
         // 大きさがなくても止まらない
         split_home(split(Rect::new(0, 0, 0, 0)).1);
+        let (docs, exit) = split_home(Rect::new(0, 2, 200, 48));
+        assert_eq!(docs, Rect::new(25, 2, 150, 46));
+        assert_eq!(exit, Rect::new(25, 48, 4, 1));
         in_frame(Rect::new(0, 0, 0, 0));
         // 広ければ周りを空け、狭ければ空けない
         assert_eq!(
@@ -1238,6 +1334,12 @@ mod tests {
         );
         assert_eq!(in_frame(Rect::new(0, 2, 80, 22)), Rect::new(1, 3, 78, 20));
         assert_eq!(split(Rect::new(0, 0, 9, 1)).1.height, 0);
+    }
+
+    #[test]
+    fn titles_are_capitalized_words() {
+        assert_eq!(title("nextjs-update"), "Nextjs Update");
+        assert_eq!(title("a--APIの-調査"), "A APIの 調査");
     }
 
     #[test]

@@ -102,6 +102,15 @@ impl Db {
         Ok(())
     }
 
+    /// 会話を忘れる。次は新しく始まる。
+    pub fn forget_session(&self, project: &str, action: &str) -> Result<(), String> {
+        self.execute(
+            "DELETE FROM sessions WHERE project = ?1 AND action = ?2",
+            params![project, action],
+        )?;
+        Ok(())
+    }
+
     /// 削除したプロジェクトの記録を消す。同じ名前で作り直したときに残さない。
     pub fn forget_project(&self, project: &str) -> Result<(), String> {
         for table in ["last_talks", "sessions"] {
@@ -152,8 +161,10 @@ mod tests {
         db.set_session("a", "discuss", "claude", "3").unwrap();
         assert_eq!(get("discuss"), Some("3".into()));
         assert_eq!(db.session("b", "discuss").unwrap(), None);
+        db.forget_session("a", "apply").unwrap();
+        assert_eq!((get("discuss"), get("apply")), (Some("3".into()), None));
         db.forget_project("a").unwrap();
-        assert_eq!((get("discuss"), get("apply")), (None, None));
+        assert_eq!(get("discuss"), None);
     }
 
     #[test]

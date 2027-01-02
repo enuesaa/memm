@@ -279,7 +279,7 @@ impl Site {
                 // 見出しごとに畳むのは app.js
                 ARTIFACT => format!("<div data-file=\"{file}\">{frontmatter}{body}</div>"),
                 NOTE => format!(
-                    "<div data-file=\"{file}\"><h2>{label}</h2>{frontmatter}{body}</div>"
+                    "<div data-file=\"{file}\">{frontmatter}{body}</div>"
                 ),
                 _ => format!(
                     "<details data-file=\"{file}\"><summary><h2>{label}</h2></summary>{frontmatter}{body}</details>"
@@ -461,11 +461,11 @@ mod tests {
             "<header><article><h1>p</h1>",
             "<aside><pre class=\"fm\"><code>lookup: []",
             "<main><section><div data-file=\"ARTIFACT.md\"><p>成果",
-            "<div data-file=\"NOTE.md\"><h2>NOTE</h2>",
+            "<div data-file=\"NOTE.md\">",
             "<details data-file=\"メモ.md\"><summary><h2>メモ</h2></summary>",
         ];
         assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])));
-        assert!(!body.contains("<h1>NOTE</h1>") && !body.contains("<h1>ARTIFACT</h1>"));
+        assert!(!body.contains(">NOTE</h") && !body.contains("<h1>ARTIFACT</h1>"));
         assert!(!body.contains("himitsu"));
         let state = html_escape(&get(&d, "/api/state").body);
         assert!(body.contains(&format!("data-state=\"{state}\"")));

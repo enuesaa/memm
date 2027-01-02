@@ -249,7 +249,7 @@ impl<'a> State<'a> {
         if self.is_multi() {
             spans.push(match checked {
                 true => Span::styled("◉ ", theme::fg(ACCENT)),
-                false => Span::styled("◯ ", theme::fg(DIM)),
+                false => Span::styled("○ ", theme::fg(DIM)),
             });
         }
         let name = truncate_width(&item.name, cols.name);
@@ -532,11 +532,11 @@ mod tests {
         let mut st = State::new(&it, MANY, 10);
         st.label = Some("lookup".into());
         let lines = draw(&st, 60);
-        assert_eq!(lines[0].to_string(), "  lookup       ❯ ◯ ~/repos/a");
+        assert_eq!(lines[0].to_string(), "  lookup       ❯ ○ ~/repos/a");
         assert!(
             lines[1]
                 .to_string()
-                .starts_with(&format!("{}  ◯ ~/repos/very", " ".repeat(15)))
+                .starts_with(&format!("{}  ○ ~/repos/very", " ".repeat(15)))
         );
         let lines = draw(&st, 30);
         for l in &lines {

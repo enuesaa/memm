@@ -86,8 +86,7 @@ main [data-file="ARTIFACT.md"] > :first-child { margin-top: 0; }
 /* 成果物と混ざらないように、大きく離す */
 main [data-file="NOTE.md"] { margin-top: 160px; }
 main [data-file="NOTE.md"] > h2 { margin: 32px 0 12px; font-size: 17px; }
-main [data-file="NOTE.md"] > h2:first-child { margin: 0 0 16px; font-size: 20px; }
-main [data-file="NOTE.md"] > h2:first-child + h2 { margin-top: 0; }
+main [data-file="NOTE.md"] > h2:first-child { margin-top: 0; }
 /* 成果物ではないファイル */
 details[data-file] > summary h2 { color: var(--muted); }
 

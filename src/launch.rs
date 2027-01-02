@@ -306,6 +306,12 @@ pub fn record_talk(project: &str, action: &str) {
     }
 }
 
+pub fn forget_talk(project: &str, action: &str) {
+    if let Err(e) = Db::open().and_then(|db| db.forget_session(project, action)) {
+        ui::warn(&e);
+    }
+}
+
 /// 途中の表示を減らし、返事が終わったら ANSWER_ENV のファイルに書かせる、Claude Code の設定。利用者の設定には足されるだけ。
 const RUN_SETTINGS: &str = r#"{"viewMode":"focus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"cat > \"$MEMM_ANSWER\""}]}]}}"#;
 /// 途中の表示を減らす、Claude Code の設定。コマンドに足すので、空白を入れない
@@ -363,9 +369,13 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
     let mut view = open_view(cfg, dir, project)?;
     let mut talk = first;
     loop {
-        talk = match run_talk(&mut view, cfg, dir, project, &talk)? {
-            Ended::Quit => return Ok(0),
-            Ended::Stopped(Some(next)) => talk_for(next),
+        let mut ended = run_talk(&mut view, cfg, dir, project, &talk)?;
+        while let (Ended::Renewed, Some(view)) = (&ended, &mut view) {
+            ended = view.wait()?;
+        }
+        talk = match ended {
+            Ended::Quit | Ended::Renewed => return Ok(0),
+            Ended::Stopped(Some(next)) => chosen(next),
             _ if talk.back => discussion(false),
             // 返事が終わったので閉じた
             Ended::Finished | Ended::Stopped(None) if !action::is_command(&talk.name) => {
@@ -391,17 +401,7 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
 
 /// 次の会話を選ばせる。None は終了。
 pub fn choose(stage: &mut impl term::Stage) -> Option<Talk> {
-    ui::select_next(stage).map(talk_for)
-}
-
-fn talk_for(next: ui::Next) -> Talk {
-    match next {
-        ui::Next::Recreate(action) => Talk {
-            recreate: true,
-            ..chosen(action)
-        },
-        ui::Next::Action(action) => chosen(action),
-    }
+    ui::select_next(stage).map(chosen)
 }
 
 /// 一覧やメニューで選んだ action。
