@@ -1,14 +1,17 @@
 const artifact = document.querySelector('[data-file="ARTIFACT.md"]');
 
-// 一番上の `## 要点` は、README の下に移し、見出しの代わりに印を付ける。続きがなければ移さない
-const first = artifact?.firstElementChild;
+// 最初の見出しより前にある要点は、README の下に移し、印を付ける。続きがなければ移さない
+let lead = artifact?.querySelector(':scope > :not(.fm)');
 const readme = document.querySelector('header article');
-if (readme && first?.localName === 'h2' && first.textContent.trim() === '要点' && artifact.querySelector('h2 ~ h2')) {
+if (readme && lead && !lead.matches('h1, h2') && artifact.querySelector(':scope > h2')) {
   const summary = document.createElement('div');
   summary.dataset.file = 'ARTIFACT.md';
-  first.remove();
   summary.innerHTML = '<svg class="mark" viewBox="0 0 24 24" role="img" aria-label="要点"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.8 2.8L16 9.5"/></svg>';
-  while (artifact.firstElementChild.localName !== 'h2') summary.append(artifact.firstChild);
+  while (!lead.matches('h1, h2')) {
+    const next = lead.nextElementSibling;
+    summary.append(lead);
+    lead = next;
+  }
   readme.append(summary);
 }
 

@@ -387,7 +387,7 @@ impl Docs {
                 sheet.blank(1);
                 let start = sheet.rows.len();
                 sheet.markdown(ARTIFACT, summary, width.saturating_sub(2));
-                // 見出しの代わりに、頭に印を付ける。続きの行は字下げする
+                // 要点だと分かるように、頭に印を付ける。続きの行は字下げする
                 for (i, row) in sheet.rows[start..].iter_mut().enumerate() {
                     let mark = if i == 0 { "✓ " } else { "  " };
                     let mark = Piece::new(mark.to_string(), theme::bold(HEADING));
@@ -470,11 +470,10 @@ impl Docs {
         sheet.markdown(name, self.body(name), width);
     }
 
-    /// ARTIFACT の一番上にある要点の中身と、その続き。続きがなければ分けない。
+    /// ARTIFACT の最初の見出しより前にある要点と、その続き。どちらかがなければ分けない。
     fn summary(&self) -> Option<(&str, &str)> {
         let body = self.body(ARTIFACT).trim_start();
-        let first = body.lines().next()?;
-        if first.strip_prefix("## ")?.trim() != "要点" {
+        if body.starts_with("## ") || body.starts_with("# ") {
             return None;
         }
         let next = ["\n## ", "\n# "]
@@ -482,7 +481,6 @@ impl Docs {
             .filter_map(|h| body.find(h))
             .min()?;
         let (summary, rest) = body.split_at(next + 1);
-        let (_, summary) = summary.split_once('\n')?;
         frontmatter::first_body_line(rest).map(|_| (summary, rest))
     }
 
@@ -649,7 +647,7 @@ fn md_files(dir: &Path) -> Vec<(String, u128)> {
                 return None;
             }
             let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-            Some((name, modified.as_millis()))
+            Some((name, modified.as_nanos()))
         })
         .collect();
     let rank = |n: &str| {
@@ -717,7 +715,7 @@ mod tests {
         );
         write(
             "ARTIFACT.md",
-            "# ARTIFACT\n\n## 要点\n\n- [上げる](#決定-事項)\n- [外](https://example.com)\n\n## 決定 事項\n\n詳しい話\n\n### 小見出し\n\n中身\n",
+            "# ARTIFACT\n\n- [上げる](#決定-事項)\n- [外](https://example.com)\n\n## 決定 事項\n\n詳しい話\n\n### 小見出し\n\n中身\n",
         );
         write("NOTE.md", "# NOTE\n\n[続き](メモ.md)\n");
         write("TIMELINE.md", "# TIMELINE\n\n- 1日目\n- 2日目\n");
@@ -788,7 +786,7 @@ mod tests {
         let names: Vec<_> = docs.panes.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["README", "ARTIFACT", "NOTE"]);
         let shown = text(&docs);
-        assert!(shown.starts_with("p\n指示です\n要点\n"), "{shown}");
+        assert!(shown.starts_with("p\n指示です\n• 上げる\n"), "{shown}");
         for part in ["詳しい話", "日本語", "メモ ─"] {
             assert!(shown.contains(part), "{part}: {shown}");
         }
@@ -814,7 +812,6 @@ mod tests {
             rows.map(Row::text).collect()
         };
         assert!(rows(0)[3].starts_with("✓ • 上げる") && rows(0)[4].starts_with("  • 外"));
-        assert!(!rows(0).contains(&"要点".to_string()));
         assert_eq!(rows(1)[0], "決定 事項");
         // 線がないので、左の端から出す。1行目の高さは右と揃える
         assert_eq!(docs.panes[0].area(), Rect::new(10, 3, 27, 5));
@@ -830,9 +827,14 @@ mod tests {
         docs.resize(Rect::new(10, 2, 100, SPLIT - 1));
         assert_eq!(docs.panes.len(), 2);
         // 要点しかなければ、右に残す
-        fs::write(dir.0.join(ARTIFACT), "## 要点\n\nまだない\n").unwrap();
+        fs::write(dir.0.join(ARTIFACT), "# ARTIFACT\n\nまだない\n").unwrap();
         docs.refresh();
-        assert_eq!(docs.panes[1].sheet.rows[0].text(), "要点");
+        assert_eq!(docs.panes[1].sheet.rows[0].text(), "まだない");
+        // 見出しから始まっていれば、要点はない
+        fs::write(dir.0.join(ARTIFACT), "## 一\n\nあ\n\n## 二\n\nい\n").unwrap();
+        docs.refresh();
+        assert!(docs.panes[0].sheet.summary.is_empty());
+        assert_eq!(docs.panes[1].sheet.rows[0].text(), "一");
         // 片方しかなければ分けない
         fs::remove_file(dir.0.join(README)).unwrap();
         docs.refresh();
