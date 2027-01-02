@@ -1,8 +1,8 @@
 use crate::action::{self, APPLY, DISCUSS};
 use crate::config::{Config, SESSION};
 use crate::db::{Db, Session};
-use crate::pane::{Ended, View};
-use crate::{project, term, ui};
+use crate::pane::{Ended, Job, View};
+use crate::{project, term, ui, web};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::Value;
@@ -79,17 +79,16 @@ fn open_view(cfg: &Config, dir: &Path, project: &str) -> Result<Option<View>, St
     if cfg.editor().is_some() || term::require_terminal().is_err() {
         return Ok(None);
     }
-    let review = action::find(action::REVIEW).expect("ACTIONS にある");
-    let beside = match chosen(review).quiet(cfg, dir, project) {
-        Some(cmd) => {
-            let mut cmd = cmd?;
-            let path = answer_path(action::REVIEW)?;
-            cmd.env(ANSWER_ENV, &path);
-            Some((cmd, path))
+    let mut jobs = vec![];
+    for name in [action::REFINE, action::REVIEW] {
+        let action = action::find(name).expect("ACTIONS にある");
+        if let Some(cmd) = chosen(action).quiet(cfg, dir, project) {
+            let (mut cmd, answer) = (cmd?, answer_path(name)?);
+            cmd.env(ANSWER_ENV, &answer);
+            jobs.push(Job { name, cmd, answer });
         }
-        None => None,
-    };
-    View::open(dir, project, beside).map(Some)
+    }
+    View::open(dir, project, jobs).map(Some)
 }
 
 /// エージェントを動かし、終わるか、`stop` が true になるまで待つ。`talk` は action の名前。
@@ -175,11 +174,14 @@ pub fn prepare(cfg: &Config, dir: &Path, project: &str) {
     open_editor(cfg, dir, project);
 }
 
-/// `editor` にコマンドがあれば、それで開く。失敗しても続ける。
+/// 文書を開く。`editor` が `web` ならブラウザ、コマンドならそれで開く。失敗しても続ける。
 pub fn open_editor(cfg: &Config, dir: &Path, project: &str) {
-    if let Some(editor) = cfg.editor()
-        && let Err(e) = run(&format!("{editor} ."), None, dir, project)
-    {
+    let opened = match cfg.editor() {
+        Some(editor) => run(&format!("{editor} ."), None, dir, project).map(|_| ()),
+        None if cfg.is_web() => web::serve(dir, project),
+        None => Ok(()),
+    };
+    if let Err(e) = opened {
         ui::warn(&e);
     }
 }
@@ -322,16 +324,17 @@ fn run_quiet(view: &mut Option<View>, mut cmd: Command, talk: &Talk) -> Result<E
     let _ = std::fs::remove_file(&path);
     cmd.env(ANSWER_ENV, &path);
     let mut answer = None;
+    // memm の画面では、終わっても閉じずに、話を続けられるようにする
+    let keep = view.is_some();
     let ended = converse_once(view, cmd, Some(&talk.name), || {
-        answer = read_answer(&path);
+        if !keep {
+            answer = read_answer(&path);
+        }
         answer.is_some()
     });
     let _ = std::fs::remove_file(&path);
     if let Some(answer) = answer {
-        match view {
-            Some(view) if talk.back => view.answer(&talk.name, answer),
-            _ => term::say(answer, false),
-        }
+        term::say(answer, false);
     }
     ended
 }
@@ -361,7 +364,7 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
     loop {
         talk = match run_talk(&mut view, cfg, dir, project, &talk)? {
             Ended::Quit => return Ok(0),
-            Ended::Stopped(Some(action)) => chosen(action),
+            Ended::Stopped(Some(next)) => talk_for(next),
             _ if talk.back => discussion(false),
             // 返事が終わったので閉じた
             Ended::Finished | Ended::Stopped(None) if !action::is_command(&talk.name) => {
@@ -387,14 +390,17 @@ pub fn converse(cfg: &Config, dir: &Path, project: &str, first: Talk) -> Result<
 
 /// 次の会話を選ばせる。None は終了。
 pub fn choose(stage: &mut impl term::Stage) -> Option<Talk> {
-    match ui::select_next(stage) {
-        None => None,
-        Some(ui::Next::Recreate) => Some(discussion(true)),
-        Some(ui::Next::Action(action)) => Some(chosen(action)),
+    ui::select_next(stage).map(talk_for)
+}
+
+fn talk_for(next: ui::Next) -> Talk {
+    match next {
+        ui::Next::Recreate => discussion(true),
+        ui::Next::Action(action) => chosen(action),
     }
 }
 
-/// 一覧や画面の上端で選んだ action。
+/// 一覧やメニューで選んだ action。
 fn chosen(action: action::Action) -> Talk {
     Talk {
         back: !action::is_command(action.name),

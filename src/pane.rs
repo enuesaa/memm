@@ -1,7 +1,6 @@
-//! memm の画面。左に文書、右にエージェントか、次にすることの一覧を置く。上端に操作を並べる。
-//! `:review` は、右の下に並べて動かす。
+//! memm の画面。左に細いメニュー、右にエージェントを置く。文書と返事は、選んだ間だけ右に出す。
 //!
-//! 普段のキーは右に送る。memm が受け取るのは、文書に移る `←` と、`Ctrl-]` の次のキーだけ。
+//! キーは右に送る。memm が受け取るのは、メニューに移る `←` と、終わる `Ctrl-C`、`Ctrl-]` の次のキーだけ。
 
 mod agent;
 mod docs;
@@ -9,12 +8,15 @@ mod keys;
 mod markdown;
 mod screen;
 
-use crate::action::{self, Action};
+use crate::action::{self, APPLY, Action, DISCUSS, REFINE};
 use crate::launch;
 use crate::term::{self, Prompt};
 use crate::theme::{self, ACCENT, DIM, DONE, SUB, TEXT, WARN};
+use crate::ui::Next;
+use crate::web;
 use agent::Agent;
-use docs::{Docs, Effect, Over};
+use docs::{Docs, Effect};
+use nix::sys::termios::{FlushArg, tcflush};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
@@ -23,19 +25,21 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::{cursor, execute, queue, terminal};
 use ratatui::layout::{Margin, Position, Rect};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
-use std::collections::BTreeMap;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::io::{Stderr, Write, stderr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// これより狭い端末では、文書とエージェントを並べない
-const WIDE: u16 = 120;
-/// これより低ければ、右を上下に分けず、片方だけを出す
-const TALL: u16 = 24;
+/// メニューの幅。右端の線を含む
+const MENU: u16 = 19;
+/// メニューの項目より上の行数
+const HEAD: u16 = 1;
+/// これより狭い端末では、メニューを使うときだけ出す
+const WIDE: u16 = 80;
+/// 文書の1行の幅の上限。長すぎると読みにくい
+const LINE: u16 = 100;
 /// 擬似端末の大きさの下限。小さすぎると、全角文字を置けない
 const MIN: (u16, u16) = (3, 10);
 /// 入力を待つ時間。出力を描くまでの遅れの上限にもなる
@@ -49,8 +53,8 @@ pub enum Ended {
     Exited(i32),
     /// 用が済んだので、memm が終わらせた
     Finished,
-    /// 利用者が、画面の操作で止めた。続けて実行する action があれば、それも
-    Stopped(Option<Action>),
+    /// 利用者が、画面の操作で止めた。続けてすることを選んでいれば、それも
+    Stopped(Option<Next>),
     /// memm ごと終わらせる
     Quit,
 }
@@ -95,94 +99,82 @@ impl Drop for Fullscreen {
             terminal::LeaveAlternateScreen,
             cursor::Show
         );
+        discard_input();
         let _ = terminal::disable_raw_mode();
         term::hold(false);
     }
 }
 
-/// 画面の分け方。並べられないときは、片方だけを広く出す。
-#[derive(Debug, PartialEq)]
-struct Areas {
-    bar: Rect,
-    docs: Option<Rect>,
-    right: Option<Rect>,
-}
-
-fn split(area: Rect, docs: bool) -> Areas {
-    let bar = Rect {
-        height: area.height.min(1),
-        ..area
-    };
-    let body = Rect {
-        y: area.y + bar.height,
-        height: area.height - bar.height,
-        ..area
-    };
-    let (docs, right) = match (docs, area.width >= WIDE) {
-        (false, _) => (None, Some(body)),
-        (true, false) => (Some(body), None),
-        (true, true) => {
-            let width = body.width / 2;
-            let left = Rect { width, ..body };
-            let right = Rect {
-                x: body.x + width,
-                width: body.width - width,
-                ..body
-            };
-            (Some(left), Some(right))
-        }
-    };
-    Areas { bar, docs, right }
-}
-
-/// 右の側の分け方。(上, 境の線, 下)。`below` は、分けられないときに下を出すか。
-fn stack(right: Rect, two: bool, below: bool) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
-    match (two, right.height >= TALL) {
-        (false, _) => (Some(right), None, None),
-        (true, false) if below => (None, None, Some(right)),
-        (true, false) => (Some(right), None, None),
-        (true, true) => {
-            let height = right.height / 2;
-            let part = |y, height| Some(Rect { y, height, ..right });
-            (
-                part(right.y, height),
-                part(right.y + height, 1),
-                part(right.y + height + 1, right.height - height - 1),
-            )
-        }
+/// 終わる間に押されたキーを捨てる。残すと、memm 向けの符号がシェルに入力されてしまう。
+/// 押しっぱなしでも終われるように、待つ時間には上限を付ける。
+fn discard_input() {
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_millis(500)
+        && event::poll(Duration::from_millis(50)).unwrap_or(false)
+    {
+        let _ = event::read();
     }
+    let _ = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
 }
 
-/// 相談を止めずに、並べて動かすエージェント。返事の後も、閉じるまで聞き返せる。
+/// メニューの項目。右には、いつも選んでいる項目の中身を出す。
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    /// 今の会話か、次にすることの一覧
+    Talk,
+    /// 新しい相談
+    New,
+    File(String),
+    Action(&'static str),
+    Exit,
+}
+
+/// キーを受け取る側。
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Menu,
+    Right,
+}
+
+/// 右に出すもの。
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Talk,
+    /// 裏で動かしている action の画面
+    Beside,
+    Docs,
+}
+
+/// 相談を止めずに、裏で動かせる action。
+pub struct Job {
+    pub name: &'static str,
+    pub cmd: Command,
+    /// 返事が書かれるファイル
+    pub answer: PathBuf,
+}
+
+/// 裏で動かしている action。終わっても、話を続けられるように閉じない。
 struct Beside {
+    name: &'static str,
+    /// 返事が書かれるファイル
+    answer: PathBuf,
     agent: Agent,
-    /// 最初の返事を受け取ったか
-    answered: bool,
+    /// 最初の返事が終わった
+    done: bool,
     /// 失敗して終わった。最後の画面を残しておく
     dead: bool,
 }
 
-/// 上端で押せるもの。
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Button {
-    Exit,
-    Stop,
-    /// 並べて動かしているものを閉じる
-    Close,
-    Run(&'static str),
-    Answer(&'static str),
-    Timeline,
+impl Beside {
+    fn close(mut self) {
+        if !self.dead {
+            let _ = self.agent.terminate();
+        }
+        let _ = std::fs::remove_file(&self.answer);
+    }
 }
 
-/// 画面の中の場所。
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    Docs,
-    Right,
-    Below,
-}
-
-/// 右の上に渡すもの。memm が受け取った操作と、下に渡したものは含まない。
+/// 会話に渡すもの。memm が受け取った操作は含まない。
 enum Input {
     None,
     Key(KeyEvent),
@@ -192,32 +184,38 @@ enum Input {
     End(Ended),
 }
 
+/// メニューと右の範囲。狭い端末では、メニューを使う間だけ右に重ねる。
+fn split(area: Rect, menu: bool) -> (Option<Rect>, Rect) {
+    let wide = area.width >= WIDE;
+    let width = MENU.min(area.width);
+    let left = (wide || menu).then_some(Rect { width, ..area });
+    let right = match wide {
+        true => Rect {
+            x: area.x + width,
+            width: area.width - width,
+            ..area
+        },
+        false => area,
+    };
+    (left, right)
+}
+
 pub struct View {
     agent: Option<Agent>,
-    beside: Option<Beside>,
-    /// 並べて動かすときのコマンドと、返事が書かれるファイル
-    beside_cmd: Option<(Command, PathBuf)>,
-    /// 右の下にキーを送っている
-    below: bool,
     /// 今の会話の action の名前。聞き取りの間と、会話がない間は None
     talk: Option<String>,
+    beside: Vec<Beside>,
+    /// 裏で動かす action。メニューに並べる順
+    jobs: Vec<Job>,
     term: Terminal<CrosstermBackend<Stderr>>,
     docs: Docs,
     project: String,
-    /// 上端から実行できる action
-    jobs: Vec<&'static str>,
-    /// 実行した action の返事
-    answers: BTreeMap<String, String>,
-    /// 文書を出すか。利用者が切り替えるまでは、端末の幅で決める
-    show_docs: Option<bool>,
-    /// 文書をキーで操作している
-    reading: bool,
-    /// 上端をキーで操作しているとき、選んでいるボタン
-    picked: Option<Button>,
+    item: Item,
+    side: Side,
     /// `Ctrl-]` の次のキーを待っている
     prefix: bool,
-    /// 一度押したボタン。もう一度押すと実行する
-    asked: Option<Button>,
+    /// 一度押した項目。もう一度押すと実行する
+    asked: Option<Item>,
     /// マウスのボタンを押し始めた側。離すまで、同じ側に送る
     grabbed: Option<Side>,
     checked: Instant,
@@ -230,7 +228,9 @@ pub struct View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        self.close_beside();
+        while let Some(beside) = self.beside.pop() {
+            beside.close();
+        }
         if !self.failure.is_empty() {
             term::say(std::mem::take(&mut self.failure), true);
         }
@@ -242,32 +242,20 @@ fn text(e: std::io::Error) -> String {
 }
 
 impl View {
-    /// `beside` は、`:review` を並べて動かすコマンドと、返事が書かれるファイル。
-    /// やり取りをしない action を実行できないエージェントでは None。
-    pub fn open(
-        dir: &Path,
-        project: &str,
-        beside: Option<(Command, PathBuf)>,
-    ) -> Result<View, String> {
+    /// `jobs` は、やり取りをしない action を実行できないエージェントでは空。
+    pub fn open(dir: &Path, project: &str, jobs: Vec<Job>) -> Result<View, String> {
         term::require_terminal()?;
         let guard = Fullscreen::enter().map_err(text)?;
-        let names = action::ACTIONS.into_iter().map(|a| a.name);
         Ok(View {
             agent: None,
-            beside: None,
-            below: false,
             talk: None,
+            beside: vec![],
+            jobs,
             term: Terminal::new(CrosstermBackend::new(stderr())).map_err(text)?,
             docs: Docs::new(dir),
             project: project.to_string(),
-            jobs: names
-                .filter(|name| beside.is_some() && !action::is_command(name))
-                .collect(),
-            beside_cmd: beside,
-            answers: BTreeMap::new(),
-            show_docs: None,
-            reading: false,
-            picked: None,
+            item: Item::Talk,
+            side: Side::Right,
             prefix: false,
             asked: None,
             grabbed: None,
@@ -289,10 +277,10 @@ impl View {
         let failed = |e: String| format!("Failed to run '{prog}': {e}");
         self.failure.clear();
         self.asked = None;
-        self.picked = None;
-        let size = self.sizes().map_err(text)?.0;
+        let size = self.size().map_err(text)?;
         self.agent = Some(Agent::spawn(cmd, size).map_err(failed)?);
         self.talk = talk.map(String::from);
+        self.sync();
         let ended = self.watch(stop).map_err(|e| failed(e.to_string()));
         self.talk = None;
         if let Some(agent) = self.agent.take()
@@ -303,126 +291,157 @@ impl View {
         ended
     }
 
-    /// 任せた action の返事を控えて、開いて見せる。
-    pub fn answer(&mut self, name: &str, text: String) {
-        self.docs.open(Over::Answer(name.to_string(), text.clone()));
-        self.answers.insert(name.to_string(), text);
-        self.show_docs = Some(true);
+    fn areas(&self) -> std::io::Result<(Option<Rect>, Rect)> {
+        let area = Rect::from((Position::ORIGIN, self.term.size()?));
+        Ok(split(area, self.side == Side::Menu))
     }
 
-    fn areas(&self) -> std::io::Result<Areas> {
-        let size = self.term.size()?;
-        let docs = self.show_docs.unwrap_or(size.width >= WIDE);
-        Ok(split(Rect::from((Position::ORIGIN, size)), docs))
+    /// エージェントの画面の (行数, 桁数)。何を見ていても変えない。
+    fn size(&self) -> std::io::Result<(u16, u16)> {
+        let right = self.areas()?.1;
+        Ok((right.height.max(MIN.0), right.width.max(MIN.1)))
     }
 
-    /// キーを文書の側で受け取るか。右の側が隠れているときは、いつも受け取る。
-    fn reads(&self) -> std::io::Result<bool> {
-        Ok(self.reading || self.areas()?.right.is_none())
-    }
-
-    /// 右の上と下の、画面の (行数, 桁数)。隠れている間は、出したときの大きさ。
-    fn sizes(&self) -> std::io::Result<((u16, u16), (u16, u16))> {
-        let right = match self.areas()?.right {
-            Some(area) => area,
-            None => {
-                let whole = Rect::from((Position::ORIGIN, self.term.size()?));
-                split(whole, false).right.unwrap_or(whole)
-            }
-        };
-        let (above, _, below) = stack(right, self.beside.is_some(), self.below);
-        let size = |area: Option<Rect>| {
-            let area = area.unwrap_or(right);
-            (area.height.max(MIN.0), area.width.max(MIN.1))
-        };
-        Ok((size(above), size(below)))
-    }
-
-    /// 相談を止めずに始める。もう動いていれば、そちらに移る。
-    fn start_beside(&mut self) -> std::io::Result<()> {
-        if self.beside.is_some() {
-            self.below = true;
-            return Ok(());
+    /// メニューの行。None は空行。
+    fn rows(&self) -> Vec<Option<Item>> {
+        let mut rows = vec![None, Some(Item::Talk)];
+        // 同じものを2か所に出さない
+        if !web::is_open() {
+            let files = self.docs.names().map(|n| Some(Item::File(n.to_string())));
+            rows.extend(files);
         }
-        let size = self.sizes()?.1;
-        let Some((cmd, path)) = &self.beside_cmd else {
+        rows.push(None);
+        rows.extend(self.jobs.iter().map(|j| Some(Item::Action(j.name))));
+        rows.push(Some(Item::New));
+        // 相談と実行は、片方から、もう片方に移る
+        rows.push(Some(Item::Action(match self.talk.as_deref() {
+            None | Some(DISCUSS) => APPLY,
+            Some(_) => DISCUSS,
+        })));
+        rows.extend([None, Some(Item::Exit)]);
+        rows
+    }
+
+    fn shown(&self) -> Shown {
+        match &self.item {
+            Item::File(_) => Shown::Docs,
+            Item::Action(name) if self.beside(name).is_some() => Shown::Beside,
+            _ => Shown::Talk,
+        }
+    }
+
+    /// 選んでいる項目に、文書を合わせる。項目がなくなっていれば、会話に戻る。
+    fn sync(&mut self) {
+        if !self.rows().contains(&Some(self.item.clone())) {
+            self.item = Item::Talk;
+        }
+        if let Item::File(name) = &self.item {
+            self.docs.show(name);
+        }
+    }
+
+    fn select(&mut self, item: Item) {
+        self.item = item;
+        self.sync();
+    }
+
+    fn back_to_talk(&mut self) {
+        self.item = Item::Talk;
+        self.side = Side::Right;
+    }
+
+    fn beside(&self, name: &str) -> Option<&Beside> {
+        self.beside.iter().find(|b| b.name == name)
+    }
+
+    /// 裏で動かしている action のうち、画面に出しているもの。
+    fn beside_shown(&mut self) -> Option<&mut Beside> {
+        let Item::Action(name) = &self.item else {
+            return None;
+        };
+        self.beside.iter_mut().find(|b| b.name == *name)
+    }
+
+    /// 相談を止めずに始める。
+    fn start_beside(&mut self, name: &str) -> std::io::Result<()> {
+        self.close_beside(name);
+        let size = self.size()?;
+        let Some(job) = self.jobs.iter().find(|j| j.name == name) else {
             return Ok(());
         };
-        let _ = std::fs::remove_file(path);
-        match Agent::spawn(cmd, size) {
+        match Agent::spawn(&job.cmd, size) {
             Ok(agent) => {
-                launch::record_talk(&self.project, action::REVIEW);
-                self.answers.remove(action::REVIEW);
-                self.beside = Some(Beside {
+                launch::record_talk(&self.project, name);
+                self.beside.push(Beside {
+                    name: job.name,
+                    answer: job.answer.clone(),
                     agent,
-                    answered: false,
+                    done: false,
                     dead: false,
                 });
+                // 動いている画面を見せる
+                self.item = Item::Action(job.name);
+                self.side = Side::Menu;
             }
             Err(e) => crate::ui::warn(&e),
         }
         Ok(())
     }
 
-    fn close_beside(&mut self) {
-        self.below = false;
-        if let Some(mut beside) = self.beside.take()
-            && !beside.dead
-        {
-            let _ = beside.agent.terminate();
-        }
-        if let Some((_, path)) = &self.beside_cmd {
-            let _ = std::fs::remove_file(path);
+    fn close_beside(&mut self, name: &str) {
+        if let Some(at) = self.beside.iter().position(|b| b.name == name) {
+            self.beside.remove(at).close();
+            // 入力の続きが、相談に入らないようにする
+            if matches!(self.item, Item::Action(shown) if shown == name) {
+                self.side = Side::Menu;
+            }
         }
     }
 
-    /// 並べて動かしているものを進める。描き直すなら true。
+    /// 裏で動かしているものを進める。描き直すなら true。
     fn watch_beside(&mut self) -> std::io::Result<bool> {
-        let Some(beside) = self.beside.as_mut().filter(|b| !b.dead) else {
-            return Ok(false);
-        };
-        let (mut seen, closed) = beside.agent.pump()?;
-        if self.checked_beside.elapsed() < Duration::from_millis(100) && !closed {
-            return Ok(seen);
+        let due = self.checked_beside.elapsed() >= Duration::from_millis(100);
+        if due {
+            self.checked_beside = Instant::now();
         }
-        self.checked_beside = Instant::now();
-        let status = beside.agent.child.try_wait()?;
-        if !beside.answered
-            && let Some((_, path)) = &self.beside_cmd
-            && let Some(text) = launch::read_answer(path)
-        {
-            beside.answered = true;
-            seen = true;
-            self.answers
-                .insert(action::REVIEW.to_string(), text.clone());
-            // 相談を隠したり、読んでいるものを替えたりはしない
-            let whole = Rect::from((Position::ORIGIN, self.term.size()?));
-            if split(whole, true).right.is_some() && self.docs.over().is_none() {
-                self.docs
-                    .open(Over::Answer(action::REVIEW.to_string(), text));
-                self.show_docs = Some(true);
+        let (mut seen, mut ended) = (false, vec![]);
+        for beside in self.beside.iter_mut().filter(|b| !b.dead) {
+            let (news, closed) = beside.agent.pump()?;
+            seen |= news;
+            if !due && !closed {
+                continue;
             }
-        }
-        match status {
-            Some(status) if status.success() => self.close_beside(),
-            Some(_) => {
-                if let Some(beside) = &mut self.beside {
+            if !beside.done && launch::read_answer(&beside.answer).is_some() {
+                beside.done = true;
+                seen = true;
+            }
+            match beside.agent.child.try_wait()? {
+                None => {}
+                // 利用者が終了させた
+                Some(status) if status.success() => ended.push(beside.name),
+                Some(_) => {
                     beside.agent.pump()?;
                     beside.dead = true;
+                    seen = true;
                 }
             }
-            None => return Ok(seen),
         }
-        Ok(true)
+        for name in &ended {
+            self.close_beside(name);
+        }
+        Ok(seen || !ended.is_empty())
     }
 
-    /// 溜まった操作を受け取る。右の側に渡すものは `take` に渡す。`take` が Some を返したら終わる。
+    /// 溜まった操作を受け取る。会話に渡すものは `take` に渡す。`take` が Some を返したら終わる。
     fn listen<T>(
         &mut self,
         mut take: impl FnMut(&mut View, Input) -> std::io::Result<Option<T>>,
     ) -> std::io::Result<(bool, Option<T>)> {
         let ready = event::poll(TICK)?;
         let seen = self.watch_beside()?;
+        if web::exiting() {
+            return Ok((true, take(self, Input::End(Ended::Quit))?));
+        }
         if !ready {
             return Ok((self.refresh() || seen, None));
         }
@@ -443,13 +462,25 @@ impl View {
             return false;
         }
         self.checked = Instant::now();
-        self.docs.refresh()
+        let changed = self.docs.refresh();
+        if changed {
+            self.sync();
+        }
+        changed
     }
 
     fn watch(&mut self, mut stop: impl FnMut() -> bool) -> std::io::Result<Ended> {
         let (mut dirty, mut drawn, mut checked) = (true, Instant::now(), Instant::now());
         loop {
-            let (seen, ended) = self.listen(View::pass)?;
+            let (seen, ended) = self.listen(|view, input| {
+                if let Input::End(ended) = input {
+                    return Ok(Some(ended));
+                }
+                if let Some(agent) = &mut view.agent {
+                    feed(agent, input);
+                }
+                Ok(None)
+            })?;
             dirty |= seen;
             let agent = self.agent.as_mut().expect("動いている間だけ呼ぶ");
             if let Some(ended) = ended {
@@ -474,10 +505,7 @@ impl View {
                 }
             }
             // エージェントが描いている途中の画面は出さない
-            let beside = self.beside.as_ref().filter(|b| !b.dead);
-            let sync = agent.parser.callbacks().sync
-                || beside.is_some_and(|b| b.agent.parser.callbacks().sync);
-            let drawing = sync && drawn.elapsed() < SYNC_LIMIT;
+            let drawing = agent.parser.callbacks().sync && drawn.elapsed() < SYNC_LIMIT;
             if dirty && !drawing {
                 self.draw(None::<&NoPrompt>)?;
                 (dirty, drawn) = (false, Instant::now());
@@ -485,44 +513,30 @@ impl View {
         }
     }
 
-    /// エージェントに渡す。
-    fn pass(&mut self, input: Input) -> std::io::Result<Option<Ended>> {
-        if let Input::End(ended) = input {
-            return Ok(Some(ended));
-        }
-        if let Some(agent) = self.agent.as_mut() {
-            feed(agent, input);
-        }
-        Ok(None)
-    }
-
-    /// 右の下に送っていれば渡し、そうでなければ上のために返す。
-    fn send_below(&mut self, input: Input) -> Input {
-        match self.beside.as_mut().filter(|_| self.below) {
-            Some(beside) => {
-                if !beside.dead {
-                    feed(&mut beside.agent, input);
-                }
-                Input::None
-            }
-            None => input,
-        }
-    }
-
-    /// memm が受け取る操作を済ませ、残りを右の側のために返す。
+    /// memm が受け取る操作を済ませ、残りを会話のために返す。
     fn on_event(&mut self, ev: Event) -> std::io::Result<Input> {
         Ok(match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key)?,
             Event::Mouse(mouse) => self.on_mouse(mouse)?,
-            Event::Paste(text) if self.areas()?.right.is_some() => {
-                self.reading = false;
-                self.picked = None;
-                self.send_below(Input::Paste(text))
-            }
+            Event::Paste(text) if self.side == Side::Right => self.pass(Input::Paste(text)),
             Event::FocusGained => Input::Focus(true),
             Event::FocusLost => Input::Focus(false),
             _ => Input::None,
         })
+    }
+
+    /// 裏のものを見ていれば、それに渡す。会話を見ていれば、そのまま返す。
+    fn pass(&mut self, input: Input) -> Input {
+        match self.shown() {
+            Shown::Talk => return input,
+            Shown::Beside => {
+                if let Some(beside) = self.beside_shown().filter(|b| !b.dead) {
+                    feed(&mut beside.agent, input);
+                }
+            }
+            Shown::Docs => {}
+        }
+        Input::None
     }
 
     fn on_key(&mut self, key: KeyEvent) -> std::io::Result<Input> {
@@ -532,418 +546,323 @@ impl View {
             self.prefix = true;
             return Ok(Input::None);
         }
-        if std::mem::take(&mut self.prefix) && !is_prefix {
-            self.picked = None;
-            return self.on_command(key.code);
+        if std::mem::take(&mut self.prefix) {
+            return Ok(match key.code {
+                KeyCode::Char('x') => self.stop(),
+                KeyCode::Char('q') => Input::End(Ended::Quit),
+                // 普段は memm が受け取るので、エージェントに送る手段を残す
+                _ if is_prefix || key.code == KeyCode::Left || is_ctrl_c(&key) => match self.side {
+                    Side::Right => self.pass(Input::Key(key)),
+                    Side::Menu => Input::None,
+                },
+                _ => Input::None,
+            });
         }
-        if let Some(button) = self.picked {
-            return self.on_bar_key(key.code, button, asked);
+        // どこにいても、memm ごと終わる
+        if is_ctrl_c(&key) {
+            return Ok(Input::End(Ended::Quit));
         }
-        if self.reads()? {
-            self.on_reading_key(key)?;
-            return Ok(Input::None);
+        if self.side == Side::Menu {
+            return self.on_menu_key(key.code, asked);
         }
         if key.code == KeyCode::Left && key.modifiers.is_empty() {
-            self.reading = true;
-            self.show_docs = Some(true);
+            self.side = Side::Menu;
             return Ok(Input::None);
         }
-        Ok(self.send_below(Input::Key(key)))
+        if self.shown() == Shown::Docs {
+            return self.on_docs_key(key.code);
+        }
+        Ok(self.pass(Input::Key(key)))
     }
 
-    /// 上端に移る。押し間違えても何も始まらないように、2回押すものから始める。
-    fn enter_bar(&mut self) {
-        let buttons = self.buttons();
-        let first = buttons.iter().find(|b| **b == Button::Stop);
-        self.picked = first.or(buttons.first()).copied();
-    }
-
-    fn buttons(&self) -> Vec<Button> {
-        self.bar().into_iter().filter_map(|(_, b)| b).collect()
-    }
-
-    fn on_bar_key(
-        &mut self,
-        code: KeyCode,
-        button: Button,
-        asked: Option<Button>,
-    ) -> std::io::Result<Input> {
-        let buttons = self.buttons();
-        let at = buttons.iter().position(|b| *b == button).unwrap_or(0);
+    fn on_menu_key(&mut self, code: KeyCode, asked: Option<Item>) -> std::io::Result<Input> {
+        let items: Vec<Item> = self.rows().into_iter().flatten().collect();
+        let at = items.iter().position(|i| *i == self.item).unwrap_or(0);
         match code {
-            KeyCode::Left => self.picked = buttons.get(at.saturating_sub(1)).copied(),
-            KeyCode::Right => self.picked = buttons.get(at + 1).or(buttons.last()).copied(),
-            KeyCode::Down | KeyCode::Esc => self.picked = None,
-            KeyCode::Enter => {
-                let input = self.activate(button, asked)?;
-                if self.asked.is_none() {
-                    self.picked = None;
-                    self.reading = matches!(button, Button::Timeline | Button::Answer(_))
-                        && self.docs.over().is_some();
-                }
-                return Ok(input);
-            }
+            KeyCode::Up => self.select(items[at.saturating_sub(1)].clone()),
+            KeyCode::Down => self.select(items[(at + 1).min(items.len() - 1)].clone()),
+            // 中身を見るだけで、何も始めない
+            KeyCode::Right => match (&self.item, self.shown()) {
+                (Item::New | Item::Action(_) | Item::Exit, Shown::Talk) => {}
+                _ => self.side = Side::Right,
+            },
+            KeyCode::Enter => return self.activate(asked),
+            KeyCode::Esc => self.back_to_talk(),
+            KeyCode::Char('x') => return Ok(self.stop()),
             _ => {}
         }
         Ok(Input::None)
     }
 
-    /// `Ctrl-]` の次のキー。
-    fn on_command(&mut self, code: KeyCode) -> std::io::Result<Input> {
-        match code {
-            // 出す、キーで操作する、隠すの順に切り替える
-            KeyCode::Char('d') => {
-                let hide = self.reads()?;
-                self.reading = !hide;
-                self.show_docs = Some(!hide);
-            }
-            KeyCode::Char('t') => {
-                self.press(Button::Timeline);
-                self.reading = self.docs.over().is_some();
-            }
-            KeyCode::Char('a') => {
-                let shown = self.docs.over().cloned();
-                let next = self.next_answer(shown.as_ref());
-                match next {
-                    Some(name) => self.press(Button::Answer(name)),
-                    None => {
-                        self.docs.close();
-                    }
-                }
-                self.reading = self.docs.over().is_some();
-            }
-            KeyCode::Char('x') if self.below => self.close_beside(),
-            KeyCode::Down if self.beside.is_some() => {
-                self.leave_docs()?;
-                self.below = true;
-            }
-            KeyCode::Up => {
-                self.leave_docs()?;
-                self.below = false;
-            }
-            KeyCode::Char('x') if self.agent.is_some() => {
-                return Ok(Input::End(Ended::Stopped(None)));
-            }
-            KeyCode::Char('q') => return Ok(Input::End(Ended::Quit)),
-            // 普段は memm が受け取るので、エージェントに送る手段を残す
-            KeyCode::Left if !self.reads()? => {
-                return Ok(self.send_below(Input::Key(KeyEvent::from(KeyCode::Left))));
-            }
-            KeyCode::Char(c @ '1'..='9') => {
-                if let Some(name) = self.jobs.get(c as usize - '1' as usize) {
-                    return self.start(name);
-                }
-            }
-            _ => {}
-        }
-        Ok(Input::None)
-    }
-
-    /// action を実行する。ファイルを変更しないものは、相談を止めずに並べる。
-    fn start(&mut self, name: &str) -> std::io::Result<Input> {
-        match self.runnable(name) {
-            Some(_) if name == action::REVIEW => self.start_beside()?,
-            Some(action) => return Ok(Input::End(Ended::Stopped(Some(action)))),
-            None => {}
-        }
-        Ok(Input::None)
-    }
-
-    /// 開いている返事の次のもの。最後まで来たら None。
-    fn next_answer(&self, shown: Option<&Over>) -> Option<&'static str> {
-        let mut names = self
-            .jobs
-            .iter()
-            .copied()
-            .filter(|name| self.answers.contains_key(*name));
-        match shown {
-            Some(Over::Answer(name, _)) => names.skip_while(|n| n != name).nth(1),
-            _ => names.next(),
-        }
-    }
-
-    /// 実行できるのは、相談の間だけ。
-    fn runnable(&self, name: &str) -> Option<Action> {
-        let ready = self.agent.is_some() && self.talk.as_deref() == Some(action::DISCUSS);
-        ready.then(|| action::find(name)).flatten()
-    }
-
-    fn on_reading_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
-        let effect = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if !self.docs.step(false) && key.kind == KeyEventKind::Press {
-                    self.enter_bar();
-                }
-                None
-            }
-            KeyCode::Left => {
-                if !self.docs.close() {
-                    self.enter_bar();
-                }
-                None
-            }
-            KeyCode::Right => {
-                self.leave_docs()?;
-                None
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.docs.step(true);
-                None
-            }
-            KeyCode::PageUp | KeyCode::Char('b') => {
-                self.docs.page(false);
-                None
-            }
-            KeyCode::PageDown | KeyCode::Char(' ') => {
-                self.docs.page(true);
-                None
-            }
-            KeyCode::Home | KeyCode::Char('g') => {
-                self.docs.scroll(isize::MIN);
-                None
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                self.docs.scroll(isize::MAX);
-                None
-            }
+    fn on_docs_key(&mut self, code: KeyCode) -> std::io::Result<Input> {
+        let effect = match code {
             KeyCode::Enter => self.docs.enter(),
-            KeyCode::Char('c') => self.docs.answer().map(Effect::Copy),
-            KeyCode::Char('i') => self.docs.answer().map(Effect::Insert),
-            KeyCode::Esc | KeyCode::Char('q') => {
-                if !self.docs.close() {
-                    self.leave_docs()?;
+            _ => {
+                match code {
+                    KeyCode::Up => self.docs.step(false),
+                    KeyCode::Down => self.docs.step(true),
+                    KeyCode::PageUp => self.docs.turn(false),
+                    KeyCode::PageDown | KeyCode::Char(' ') => self.docs.turn(true),
+                    KeyCode::Home => self.docs.scroll(isize::MIN),
+                    KeyCode::End => self.docs.scroll(isize::MAX),
+                    KeyCode::Esc => self.side = Side::Menu,
+                    _ => {}
                 }
                 None
             }
-            _ => None,
         };
         self.perform(effect)
     }
 
-    fn perform(&mut self, effect: Option<Effect>) -> std::io::Result<()> {
-        match effect {
-            Some(Effect::Insert(text)) => {
-                let talking = self.talk.as_deref() == Some(action::DISCUSS);
-                // 起動の途中で送ると、途中の改行で送信されてしまう
-                if let Some(agent) = self.agent.as_mut().filter(|_| talking)
-                    && agent.parser.screen().bracketed_paste()
-                {
-                    feed(agent, Input::Paste(text));
-                    self.below = false;
-                    self.leave_docs()?;
-                }
+    /// 見ているものを止める。会話なら、次にすることを選ばせる。
+    fn stop(&mut self) -> Input {
+        match (self.shown(), &self.item) {
+            (Shown::Beside, Item::Action(name)) => self.close_beside(name),
+            (Shown::Talk, _) if self.agent.is_some() && self.item == Item::Talk => {
+                return Input::End(Ended::Stopped(None));
             }
-            Some(effect) => hand_over(effect),
-            None => {}
+            _ => {}
         }
-        Ok(())
+        Input::None
     }
 
-    /// 右の側の操作に戻る。並べられなければ、文書を隠す。
-    fn leave_docs(&mut self) -> std::io::Result<()> {
-        self.reading = false;
-        if self.areas()?.right.is_none() {
-            self.show_docs = None;
+    /// 選んでいる項目を押す。取り返しにくいものは、押し間違いに備えて2回目で実行する。
+    fn activate(&mut self, asked: Option<Item>) -> std::io::Result<Input> {
+        let name = match &self.item {
+            Item::Exit => return Ok(Input::End(Ended::Quit)),
+            Item::New => {
+                // 前の会話には戻れない
+                let talking = matches!(self.talk.as_deref(), Some(DISCUSS | APPLY));
+                if talking && asked.as_ref() == Some(&Item::New) {
+                    self.back_to_talk();
+                    return Ok(Input::End(Ended::Stopped(Some(Next::Recreate))));
+                }
+                self.asked = talking.then_some(Item::New);
+                return Ok(Input::None);
+            }
+            Item::Action(name) => *name,
+            _ => {
+                self.side = Side::Right;
+                return Ok(Input::None);
+            }
+        };
+        let working = self.beside(name).filter(|b| !b.dead);
+        if working.is_some_and(|b| !b.done) {
+            self.side = Side::Right;
+            return Ok(Input::None);
         }
-        Ok(())
+        // やり直すと、前の会話は消える
+        let careful = name == APPLY || working.is_some();
+        if careful && self.runnable(name).is_some() && asked.as_ref() != Some(&self.item) {
+            self.asked = Some(self.item.clone());
+            return Ok(Input::None);
+        }
+        self.start(name)
+    }
+
+    /// action を実行する。やり取りをしないものは、相談を止めずに裏で動かす。
+    fn start(&mut self, name: &str) -> std::io::Result<Input> {
+        match self.runnable(name) {
+            Some(_) if !action::is_command(name) => self.start_beside(name)?,
+            Some(action) => {
+                self.back_to_talk();
+                return Ok(Input::End(Ended::Stopped(Some(Next::Action(action)))));
+            }
+            None => {}
+        }
+        Ok(Input::None)
+    }
+
+    /// 実行できるのは、相談の間だけ。ほかの会話からは、相談に戻れる。
+    /// 裏で動かすのは1つまで。書き換えている途中の文書を、ほかの action に読ませない。
+    fn runnable(&self, name: &str) -> Option<Action> {
+        self.agent.as_ref()?;
+        let ready = match self.talk.as_deref()? {
+            DISCUSS => {
+                let busy = self.beside.iter().find(|b| !b.dead && !b.done);
+                let busy = busy.map(|b| b.name);
+                match name {
+                    DISCUSS => false,
+                    APPLY => busy != Some(REFINE),
+                    _ => busy.is_none(),
+                }
+            }
+            _ => name == DISCUSS,
+        };
+        ready.then(|| action::find(name)).flatten()
+    }
+
+    fn perform(&mut self, effect: Option<Effect>) -> std::io::Result<Input> {
+        match effect {
+            Some(effect) => hand_over(effect),
+            None => {
+                // リンクで、ほかの文書に移ったかもしれない
+                if let Item::File(_) = &self.item {
+                    self.item = Item::File(self.docs.page().to_string());
+                }
+            }
+        }
+        Ok(Input::None)
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) -> std::io::Result<Input> {
-        let areas = self.areas()?;
+        let (menu, right) = self.areas()?;
         let at = Position::new(mouse.column, mouse.row);
-        let over = |area: Option<Rect>| area.is_some_and(|area| area.contains(at));
         let down = matches!(mouse.kind, MouseEventKind::Down(_));
-        let (above, _, below) = match areas.right {
-            Some(right) => stack(right, self.beside.is_some(), self.below),
-            None => (None, None, None),
-        };
         if down {
             self.grabbed = None;
-            self.picked = None;
-            if areas.bar.contains(at) {
-                return self.click(mouse.column);
-            }
-            self.asked = None;
         }
-        let side = match self.grabbed {
-            Some(side) => side,
-            None if over(areas.docs) => Side::Docs,
-            None if over(above) => Side::Right,
-            None if over(below) => Side::Below,
-            None => return Ok(Input::None),
+        let over = match menu.filter(|area| area.contains(at)) {
+            Some(_) => Side::Menu,
+            None => Side::Right,
         };
+        let side = self.grabbed.unwrap_or(over);
         match mouse.kind {
             MouseEventKind::Down(_) => self.grabbed = Some(side),
             MouseEventKind::Up(_) => self.grabbed = None,
             _ => {}
         }
-        if side != Side::Docs {
-            if down {
-                self.reading = false;
-                self.below = side == Side::Below;
-            }
-            if side == Side::Right {
-                return Ok(above.map_or(Input::None, |area| Input::Mouse(mouse, area)));
-            }
-            if let (Some(area), Some(beside)) = (below, &mut self.beside)
-                && !beside.dead
-            {
-                feed(&mut beside.agent, Input::Mouse(mouse, area));
-            }
-            return Ok(Input::None);
+        if side == Side::Menu {
+            let Some(area) = menu.filter(|_| down) else {
+                return Ok(Input::None);
+            };
+            let asked = self.asked.take();
+            let (rows, from) = self.visible_rows(area.height);
+            let line = (mouse.row - area.y).checked_sub(HEAD).map(usize::from);
+            let hit = line.and_then(|line| rows.get(from + line).cloned());
+            return match hit.flatten() {
+                Some(item) => {
+                    self.side = Side::Menu;
+                    let again = self.item == item;
+                    self.select(item);
+                    // 終わっていれば、1回目は読むだけにする
+                    if !again && self.beside_shown().is_some_and(|b| b.done) {
+                        return Ok(Input::None);
+                    }
+                    self.activate(asked)
+                }
+                None => Ok(Input::None),
+            };
         }
-        let Some(area) = areas.docs.map(docs_inner) else {
-            return Ok(Input::None);
-        };
-        let at = inside(&mouse, area);
+        if down {
+            self.asked = None;
+            self.side = Side::Right;
+        }
+        if self.shown() != Shown::Docs {
+            return Ok(self.pass(Input::Mouse(mouse, right)));
+        }
+        let at = inside(&mouse, docs_inner(right));
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => self.docs.mouse_down(at),
             MouseEventKind::Drag(MouseButton::Left) => self.docs.mouse_drag(at),
             MouseEventKind::Up(MouseButton::Left) => {
                 let effect = self.docs.mouse_up();
-                self.perform(effect)?;
+                return self.perform(effect);
             }
             _ => self.docs.scroll(wheel(&mouse)),
         }
         Ok(Input::None)
     }
 
-    /// 上端を押した。終わらせるものは、押し間違いに備えて2回目で実行する。
-    fn click(&mut self, x: u16) -> std::io::Result<Input> {
-        let mut left = 0;
-        let hit = self.bar().into_iter().find_map(|(span, button)| {
-            left += span.width() as u16;
-            (x < left).then_some(button)
-        });
-        let asked = self.asked.take();
-        match hit.flatten() {
-            Some(button) => self.activate(button, asked),
-            None => Ok(Input::None),
-        }
+    /// メニューの行と、見せ始める位置。低い端末でも、選んでいる項目が見えるようにする。
+    fn visible_rows(&self, height: u16) -> (Vec<Option<Item>>, usize) {
+        let rows = self.rows();
+        let at = rows.iter().position(|r| r.as_ref() == Some(&self.item));
+        let from = (at.unwrap_or(0) + 1).saturating_sub(height.saturating_sub(HEAD) as usize);
+        (rows, from)
     }
 
-    /// ボタンを押す。`asked` は、直前に一度押したもの。
-    fn activate(&mut self, button: Button, asked: Option<Button>) -> std::io::Result<Input> {
-        match button {
-            Button::Exit | Button::Stop | Button::Close if asked != Some(button) => {
-                self.asked = Some(button);
-            }
-            Button::Exit => return Ok(Input::End(Ended::Quit)),
-            Button::Stop => return Ok(Input::End(Ended::Stopped(None))),
-            Button::Close => self.close_beside(),
-            Button::Run(name) => return self.start(name),
-            _ => self.press(button),
-        }
-        Ok(Input::None)
-    }
-
-    /// 文書の側に開く。もう開いていれば閉じる。
-    fn press(&mut self, button: Button) {
-        let over = match button {
-            Button::Timeline if self.docs.has_timeline() => Over::Timeline,
-            Button::Answer(name) => match self.answers.get(name) {
-                Some(text) => Over::Answer(name.to_string(), text.clone()),
-                None => return,
-            },
-            _ => return,
-        };
-        if self.docs.over() == Some(&over) {
-            self.docs.close();
-            return;
-        }
-        self.docs.open(over);
-        self.show_docs = Some(true);
-    }
-
-    /// 上端に並べるもの。いつも同じ順に並べ、動いているものだけ目立たせる。
-    fn bar(&self) -> Vec<(Span<'static>, Option<Button>)> {
-        let gap = |n: usize| (Span::raw(" ".repeat(n)), None);
+    fn menu(&self, height: u16) -> Vec<Line<'static>> {
         let color = if self.prefix { ACCENT } else { TEXT };
-        let item = |label: String, style: Style, button: Option<Button>| {
-            let (label, style) = match button.is_some() && button == self.asked {
-                true => ("really?".to_string(), theme::bold(WARN)),
-                false if button.is_some() && button == self.picked => (label, theme::bold(ACCENT)),
-                false => (label, style),
+        let width = MENU as usize - 4;
+        let project = term::truncate_width(&self.project, width + 2);
+        let mut lines = vec![Line::styled(format!(" {project}"), theme::bold(color))];
+        let (rows, from) = self.visible_rows(height);
+        for row in rows.into_iter().skip(from) {
+            let Some(item) = row else {
+                lines.push(Line::default());
+                continue;
             };
-            (Span::styled(label, style), button)
-        };
-        let mut out = vec![
-            gap(1),
-            item("exit".into(), theme::fg(SUB), Some(Button::Exit)),
-            gap(2),
-            item(self.project.clone(), theme::bold(color), None),
-            gap(3),
-        ];
-        let talk = self.talk.as_deref();
-        let live = |name: &str| item(action::label(name), theme::bold(TEXT), Some(Button::Stop));
-        let beside = |name: &str| self.beside.is_some() && name == action::REVIEW;
-        // ふだん並べないもの(apply など)は、左に足す
-        if let Some(name) = talk.filter(|n| *n != action::DISCUSS && !self.jobs.contains(n)) {
-            out.extend([live(name), gap(2)]);
+            let here = item == self.item;
+            let (label, mark) = self.label(&item);
+            let idle = match &item {
+                Item::New => !matches!(self.talk.as_deref(), Some(DISCUSS | APPLY)),
+                Item::Action(name) => self.runnable(name).is_none() && mark.content.is_empty(),
+                _ => false,
+            };
+            let style = match (here, self.side) {
+                _ if self.asked.as_ref() == Some(&item) => theme::bold(WARN),
+                (true, Side::Menu) => theme::bold(ACCENT),
+                (true, Side::Right) => theme::bold(TEXT),
+                _ => theme::fg(if idle { DIM } else { SUB }),
+            };
+            let label = match self.asked.as_ref() == Some(&item) {
+                true => "really?".to_string(),
+                false => term::truncate_width(&term::plain(&label), width - 2),
+            };
+            let head = match (here, self.side) {
+                (true, Side::Menu) => Span::styled(" ❯ ", theme::bold(ACCENT)),
+                (true, Side::Right) => Span::styled(" ❯ ", theme::fg(DIM)),
+                _ => Span::raw("   "),
+            };
+            lines.push(Line::from(vec![head, Span::styled(label, style), mark]));
         }
-        out.push(match talk == Some(action::DISCUSS) {
-            true => live(action::DISCUSS),
-            false => item(action::DISCUSS.into(), theme::fg(DIM), None),
-        });
-        for name in &self.jobs {
-            out.push(gap(2));
-            out.push(match (talk == Some(*name), self.runnable(name)) {
-                (true, _) => live(name),
-                _ if beside(name) => {
-                    item(action::label(name), theme::bold(TEXT), Some(Button::Close))
-                }
-                (_, Some(_)) => item(action::label(name), theme::fg(SUB), Some(Button::Run(name))),
-                _ => item(action::label(name), theme::fg(DIM), None),
-            });
-            if self.answers.contains_key(*name) {
-                out.push(item(
-                    " ✓".into(),
-                    theme::fg(DONE),
-                    Some(Button::Answer(name)),
-                ));
+        lines
+    }
+
+    /// 項目の名前と、後ろに付ける印。
+    fn label(&self, item: &Item) -> (String, Span<'static>) {
+        let none = Span::raw("");
+        match item {
+            Item::Talk => {
+                let talk = self.talk.as_deref().unwrap_or(DISCUSS);
+                (action::label(talk), none)
+            }
+            Item::File(name) => {
+                let name = name.strip_suffix(".md").unwrap_or(name);
+                (name.to_string(), none)
+            }
+            Item::New => (":renew".to_string(), none),
+            Item::Exit => ("exit".to_string(), none),
+            Item::Action(name) => {
+                let mark = match self.beside(name) {
+                    Some(beside) if beside.dead => Span::styled(" !", theme::bold(WARN)),
+                    Some(beside) if beside.done => Span::styled(" ✓", theme::fg(DONE)),
+                    Some(_) => Span::styled(" …", theme::bold(TEXT)),
+                    None => none,
+                };
+                (action::label(name), mark)
             }
         }
-        if self.docs.has_timeline() {
-            out.push(gap(3));
-            out.push(item(
-                "timeline".into(),
-                theme::fg(SUB),
-                Some(Button::Timeline),
-            ));
-        }
-        out
     }
 
     fn draw<P: Prompt>(&mut self, prompt: Option<&P>) -> std::io::Result<()> {
         self.term.autoresize()?;
-        let areas = self.areas()?;
-        let (above, below) = self.sizes()?;
+        let (menu, right) = self.areas()?;
+        let (rows, cols) = self.size()?;
         if let Some(agent) = &mut self.agent {
-            agent.resize(above.0, above.1);
+            agent.resize(rows, cols);
         }
-        if let Some(beside) = self.beside.as_mut().filter(|b| !b.dead) {
-            beside.agent.resize(below.0, below.1);
+        for beside in self.beside.iter_mut().filter(|b| !b.dead) {
+            beside.agent.resize(rows, cols);
         }
-        if let Some(area) = areas.docs {
-            self.docs.resize(docs_inner(area));
-        }
-        let bar: Line = self.bar().into_iter().map(|(span, _)| span).collect();
-        let screen = self.agent.as_ref().map(|a| a.parser.screen());
-        let side = self.beside.as_ref().map(|b| b.agent.parser.screen());
-        let (right, line, lower) = match areas.right {
-            Some(right) => stack(right, side.is_some(), self.below),
-            None => (None, None, None),
+        self.docs.resize(docs_inner(right));
+        let lines = menu.map(|area| self.menu(area.height));
+        let on_menu = self.side == Side::Menu;
+        let shown = self.shown();
+        let agent = match shown {
+            Shown::Talk => self.agent.as_ref(),
+            Shown::Beside => {
+                let shown = |b: &&Beside| self.item == Item::Action(b.name);
+                self.beside.iter().find(shown).map(|b| &b.agent)
+            }
+            Shown::Docs => None,
         };
-        let (shown, right) = (right.is_some(), right.unwrap_or_default());
-        let on_side = self.below && side.is_some();
+        let screen = agent.map(|a| a.parser.screen());
+        let prompt = prompt.filter(|_| shown == Shown::Talk);
         let asking = right.inner(Margin::new(2.min(right.width / 2), 1.min(right.height / 2)));
-        let barred = self.picked.is_some();
         let (caret, visible) = match (screen, prompt) {
-            _ if barred || self.reading || areas.right.is_none() => (None, false),
-            _ if on_side => match (side, lower) {
-                (Some(side), Some(area)) => (screen::caret(side, area), !side.hide_cursor()),
-                _ => (None, false),
-            },
+            _ if on_menu => (None, false),
             (Some(screen), _) => (screen::caret(screen, right), !screen.hide_cursor()),
             (None, Some(prompt)) => {
                 let at = prompt.cursor(asking.width);
@@ -952,42 +871,30 @@ impl View {
             }
             _ => (None, false),
         };
-        let reading = self.reads()? && !barred;
         let docs = &self.docs;
 
         queue!(stderr(), terminal::BeginSynchronizedUpdate)?;
         self.term.draw(|f| {
-            f.render_widget(Paragraph::new(bar), areas.bar);
-            if let Some(area) = areas.docs {
-                docs.render(docs_inner(area), f.buffer_mut(), reading);
-                if areas.right.is_some() {
-                    let color = if reading { ACCENT } else { DIM };
-                    let line = Block::new().borders(Borders::RIGHT);
-                    f.render_widget(line.border_style(theme::fg(color)), area);
-                }
+            if let Some(screen) = screen {
+                screen::render(screen, right, f.buffer_mut());
+            } else if let Some(prompt) = prompt {
+                let height = asking.height.min(prompt.height() as u16);
+                let area = Rect { height, ..asking };
+                let lines = prompt.lines(area.width, area.height);
+                f.render_widget(Paragraph::new(lines), area);
+            } else if shown == Shown::Docs {
+                docs.render(docs_inner(right), f.buffer_mut(), !on_menu);
             }
-            if let (Some(side), Some(area)) = (side, lower) {
-                screen::render(side, area, f.buffer_mut());
+            if let (Some(area), Some(lines)) = (menu, lines) {
+                let color = if on_menu { ACCENT } else { DIM };
+                let line = Block::new()
+                    .borders(Borders::RIGHT)
+                    .border_style(theme::fg(color));
+                // 狭い端末では、右に重なっている
+                f.render_widget(Clear, area);
+                f.render_widget(Paragraph::new(lines).block(line), area);
             }
-            if let Some(area) = line {
-                let color = if on_side && !reading && !barred {
-                    ACCENT
-                } else {
-                    DIM
-                };
-                let line = "─".repeat(area.width as usize);
-                f.render_widget(Paragraph::new(Span::styled(line, theme::fg(color))), area);
-            }
-            if shown {
-                if let Some(screen) = screen {
-                    screen::render(screen, right, f.buffer_mut());
-                } else if let Some(prompt) = prompt {
-                    let height = asking.height.min(prompt.height() as u16);
-                    let area = Rect { height, ..asking };
-                    let lines = prompt.lines(area.width, area.height);
-                    f.render_widget(Paragraph::new(lines), area);
-                }
-            }
+            screen::fill_wide(f.buffer_mut());
             if let Some(at) = caret.filter(|_| visible) {
                 f.set_cursor_position(at);
             }
@@ -1001,8 +908,7 @@ impl View {
 
     fn ask_inside<P: Prompt>(&mut self, prompt: &mut P) -> std::io::Result<Option<P::Output>> {
         self.asked = None;
-        self.picked = None;
-        self.leave_docs()?;
+        self.back_to_talk();
         let mut dirty = true;
         loop {
             if dirty {
@@ -1099,12 +1005,14 @@ impl Prompt for NoPrompt {
     fn on_paste(&mut self, _: &str) {}
 }
 
-/// 文字を置く範囲。左右に余白を取り、右端に境の線を引く。
+/// 文書の文字を置く範囲。
 fn docs_inner(area: Rect) -> Rect {
+    let margin = 2.min(area.width);
     Rect {
-        x: area.x + 1.min(area.width),
-        width: area.width.saturating_sub(3),
-        ..area
+        x: area.x + margin,
+        y: area.y + 1.min(area.height),
+        width: (area.width - margin).saturating_sub(2).min(LINE),
+        height: area.height.saturating_sub(1),
     }
 }
 
@@ -1123,6 +1031,10 @@ fn wheel(mouse: &MouseEvent) -> isize {
         MouseEventKind::ScrollDown => 3,
         _ => 0,
     }
+}
+
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c')
 }
 
 /// `Ctrl-]`。修飾キーを区別できない端末では、同じ符号が Ctrl-5 として届く。
@@ -1145,7 +1057,6 @@ fn hand_over(effect: Effect) {
             // 終わるまで戻らない環境でも、画面を止めない
             std::thread::spawn(move || cmd.status());
         }
-        Effect::Insert(_) => {}
     }
 }
 
@@ -1195,28 +1106,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn panes_are_side_by_side_only_when_wide() {
-        let wide = split(Rect::new(0, 0, 160, 40), true);
-        assert_eq!(wide.docs, Some(Rect::new(0, 1, 80, 39)));
-        assert_eq!(wide.right, Some(Rect::new(80, 1, 80, 39)));
-        let narrow = split(Rect::new(0, 0, 100, 40), true);
-        assert_eq!((narrow.docs.is_some(), narrow.right), (true, None));
-        assert_eq!(split(Rect::new(0, 0, 160, 40), false).docs, None);
-        // 高さがなくても止まらない
-        split(Rect::new(0, 0, 0, 0), true);
-    }
-
-    #[test]
-    fn the_right_side_is_stacked_only_when_tall() {
-        let tall = Rect::new(80, 1, 80, 39);
-        assert_eq!(stack(tall, false, false), (Some(tall), None, None));
-        let (above, line, below) = stack(tall, true, false);
-        assert_eq!(above, Some(Rect::new(80, 1, 80, 19)));
-        assert_eq!(line, Some(Rect::new(80, 20, 80, 1)));
-        assert_eq!(below, Some(Rect::new(80, 21, 80, 19)));
-        let low = Rect::new(0, 1, 80, 20);
-        assert_eq!(stack(low, true, false), (Some(low), None, None));
-        assert_eq!(stack(low, true, true), (None, None, Some(low)));
+    fn the_menu_covers_the_agent_only_when_narrow() {
+        let wide = Rect::new(0, 0, 160, 40);
+        let (menu, right) = split(wide, false);
+        assert_eq!(menu, Some(Rect::new(0, 0, MENU, 40)));
+        assert_eq!(right, Rect::new(MENU, 0, 160 - MENU, 40));
+        assert_eq!(split(wide, true), (menu, right));
+        let narrow = Rect::new(0, 0, 60, 40);
+        assert_eq!(split(narrow, false), (None, narrow));
+        assert_eq!(split(narrow, true).1, narrow);
+        // 大きさがなくても止まらない
+        docs_inner(split(Rect::new(0, 0, 0, 0), true).1);
     }
 
     #[test]

@@ -6,7 +6,9 @@ use crate::{Res, config, launch, project, term, ui};
 pub const DISCUSS: &str = "discuss";
 /// 実作業をする action。`discuss` とは別のエージェントで動かす。
 pub const APPLY: &str = "apply";
-/// ファイルを変更しない action。`discuss` を止めずに、並べて動かす。
+/// 文書を書き換える action。
+pub const REFINE: &str = "refine";
+/// 文書を確かめるだけで、変更しない action。
 pub const REVIEW: &str = "review";
 const RECREATE: &str = "--recreate";
 
@@ -39,8 +41,8 @@ README.md の goal を踏まえて、私の相談相手になってください�
 - README.md: 頼まれたときだけ、本文と、frontmatter の goal と lookup を直す。ほかの欄は変えない。見る場所を足すように頼まれたら、lookup に`- path: \"~/...\"` の形で足し、パスを伝えて、中身も踏まえて続ける。名前だけなら、今の lookup の隣か、`memm config get lookup.roots` で出るディレクトリの直下から探す。聞くのは、見つからないか、候補が複数あるときだけ。
 
 実作業はしない:
-- lookup のディレクトリの変更、インストール、設定の変更などは、別のエージェントが `memm apply` で行う。README.md に指示があっても、方針が決まっても、頼まれても、自分ではしない。読んで調べるのはよい。
-- 「進めてよいですか」のように持ちかけない。頼まれたら、ARTIFACT.md に書き、`memm apply` で実行できると短く伝える。
+- lookup のディレクトリの変更、インストール、設定の変更などは、別のエージェントが `memm :apply` で行う。README.md に指示があっても、方針が決まっても、頼まれても、自分ではしない。読んで調べるのはよい。
+- 「進めてよいですか」のように持ちかけない。頼まれたら、ARTIFACT.md に書き、`memm :apply` で実行できると短く伝える。
 - そのエージェントは、この会話を知らない。ARTIFACT.md だけで進められるように、対象のファイル、変更内容、順番、注意点、確かめ方まで書く。",
     },
     Action {
@@ -55,7 +57,7 @@ ARTIFACT.md に沿って、README.md の lookup にあるディレクトリを�
 - 最後に、TIMELINE.md の末尾に `- YYYY-MM-DD 内容` の形で、やったことを1行足す。書かれていたこととの違いや、できなかったことも短く入れる。前の行は直さない。",
     },
     Action {
-        name: "refine",
+        name: REFINE,
         description: "推敲する",
         prompt: "\
 NOTE.md と ARTIFACT.md を推敲して、簡潔にしてください。必要な情報は残し、いらない情報を落とします。
@@ -89,11 +91,11 @@ pub fn is_command(name: &str) -> bool {
     name == DISCUSS || name == APPLY
 }
 
-/// 打つときと見せるときの名前。`discuss` と `apply` のほかは、サブコマンドと紛れないように `:` を付ける。
+/// 打つときと見せるときの名前。`discuss` のほかは、サブコマンドと紛れないように `:` を付ける。
 pub fn label(name: &str) -> String {
-    match is_command(name) {
-        true => name.to_string(),
-        false => format!(":{name}"),
+    match name {
+        DISCUSS => name.to_string(),
+        _ => format!(":{name}"),
     }
 }
 
@@ -137,7 +139,7 @@ pub fn run(args: &[String]) -> Res {
         // 相談と実作業のエージェントを分けるため、今の会話では実行させない
         if name == APPLY {
             return Err(
-                "'apply' needs its own agent. Stop this one and choose apply, or run it in another terminal"
+                "':apply' needs its own agent. Stop this one and choose :apply, or run it in another terminal"
                     .to_string(),
             );
         }
@@ -212,6 +214,11 @@ mod tests {
         assert_eq!(parse_label(":review"), Some("review"));
         assert_eq!(parse_label("review"), None);
         assert_eq!(label("refine"), ":refine");
+        assert_eq!(label(APPLY), ":apply");
+        // 前の打ち方も受け付ける
+        for word in ["apply", ":apply"] {
+            assert_eq!(parse_label(word), Some(APPLY));
+        }
         assert_eq!(parse_label("refine"), None);
         assert_eq!(parse_label(":"), Some(""));
     }

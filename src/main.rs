@@ -11,6 +11,7 @@ mod term;
 mod text;
 mod theme;
 mod ui;
+mod web;
 
 use clap::{Parser, Subcommand};
 use std::process::exit;
@@ -38,8 +39,8 @@ enum Cmd {
         #[command(subcommand)]
         command: Option<config::ConfigCmd>,
     },
-    /// `discuss`, `apply` or `:<action>`, with an optional note, runs an action. `:` lists actions.
-    /// `discuss` and `apply` continue their last conversation unless `--recreate` is given
+    /// `discuss` or `:<action>`, with an optional note, runs an action. `:` lists actions.
+    /// `discuss` and `:apply` continue their last conversation unless `--recreate` is given
     #[command(external_subcommand)]
     External(Vec<String>),
 }

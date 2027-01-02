@@ -3,6 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use unicode_width::UnicodeWidthStr;
 use vt100::{Callbacks, Screen};
 
 /// エージェントから見た端末。画面の中身以外の状態を持つ。
@@ -160,6 +161,21 @@ fn style(cell: &vt100::Cell) -> Style {
     style
 }
 
+/// 全角文字の右半分にも、左半分と同じ見た目を記録する。端末には色が付いて見えているので、
+/// 記録がないと、消すべき色に気付けずに残ってしまう。描き終わったものに使う。
+pub fn fill_wide(buf: &mut Buffer) {
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right().saturating_sub(1) {
+            let cell = &buf[(x, y)];
+            if cell.symbol().width() > 1 {
+                let style = cell.style();
+                buf[(x + 1, y)].set_style(style);
+            }
+        }
+    }
+}
+
 /// エージェントが選んだ色を、そのまま出す。
 fn color(color: vt100::Color) -> Color {
     match color {
@@ -224,5 +240,55 @@ mod tests {
     fn copies_and_notices_go_to_the_real_terminal() {
         let p = parser("\x1b]52;c;YQ==\x07\x1b]9;done\x1b\\\x1b]8;;http://x\x07");
         assert_eq!(p.callbacks().forward, b"\x1b]52;c;YQ==\x07\x1b]9;done\x07");
+    }
+
+    /// 端末に見えている背景色。全角文字は、2桁とも塗られる。
+    fn paint(seen: &mut [Color], updates: &[(u16, u16, &ratatui::buffer::Cell)]) {
+        for (x, _, cell) in updates {
+            let width = cell.symbol().width().max(1);
+            seen[*x as usize..*x as usize + width].fill(cell.bg);
+        }
+    }
+
+    #[test]
+    fn no_color_is_left_behind_when_wide_characters_shift() {
+        let area = Rect::new(0, 0, 5, 1);
+        // 5桁に収まる並びの全部。A は赤い背景の全角、a は背景のない全角、r は赤い半角
+        let mut rows = vec![String::new()];
+        for _ in 0..5 {
+            let add = |row: &String| ["A", "a", "r", " "].map(|c| format!("{row}{c}"));
+            rows.extend(rows.iter().flat_map(add).collect::<Vec<_>>());
+            rows.sort();
+            rows.dedup();
+        }
+        let columns = |row: &String| -> usize {
+            let width = |c| if "Aa".contains(c) { 2 } else { 1 };
+            row.chars().map(width).sum()
+        };
+        rows.retain(|row| columns(row) == 5);
+        let draw = |row: &String| {
+            let mut buf = Buffer::empty(area);
+            let mut x = 0;
+            for c in row.chars() {
+                let red = Style::new().bg(Color::Red);
+                let (text, style) = match c {
+                    'A' => ("あ", red),
+                    'a' => ("あ", Style::new()),
+                    'r' => ("x", red),
+                    _ => (" ", Style::new()),
+                };
+                (x, _) = buf.set_stringn(x, 0, text, 2, style);
+            }
+            fill_wide(&mut buf);
+            buf
+        };
+        for (old, new) in rows.iter().flat_map(|o| rows.iter().map(move |n| (o, n))) {
+            let (first, second) = (draw(old), draw(new));
+            let (mut seen, mut want) = (vec![Color::Reset; 5], vec![Color::Reset; 5]);
+            paint(&mut seen, &Buffer::empty(area).diff(&first));
+            paint(&mut seen, &first.diff(&second));
+            paint(&mut want, &Buffer::empty(area).diff(&second));
+            assert_eq!(seen, want, "{old:?} -> {new:?}");
+        }
     }
 }

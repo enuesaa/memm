@@ -9,6 +9,8 @@ pub struct Config {
     map: BTreeMap<String, (String, bool)>,
 }
 
+/// 文書をブラウザで見せる `editor`
+const WEB: &str = "web";
 /// 文書を memm の画面で見せる `editor`
 const TUI: &str = "tui";
 
@@ -63,7 +65,7 @@ impl Config {
         let mut put = |k: String, v: &str| {
             map.insert(k, (v.to_string(), true));
         };
-        put("editor".into(), TUI);
+        put("editor".into(), WEB);
         put("agent".into(), "claude");
         put("lookup.roots".into(), "");
         for (name, new, resume) in BUILTIN_AGENTS {
@@ -104,10 +106,14 @@ impl Config {
         self.get(key).map_or("", |(v, _)| v)
     }
 
-    /// 文書を開くコマンド。memm の画面で見せるなら None。
-    /// `web` は、前にブラウザで見せていたころの設定。
+    /// 文書を開くコマンド。memm が見せるなら None。
     pub fn editor(&self) -> Option<&str> {
-        Some(self.value("editor")).filter(|e| *e != TUI && *e != "web")
+        Some(self.value("editor")).filter(|e| *e != TUI && *e != WEB)
+    }
+
+    /// 文書をブラウザで見せるか。
+    pub fn is_web(&self) -> bool {
+        self.value("editor") == WEB
     }
 
     pub fn lookup_roots(&self) -> Vec<String> {
@@ -250,10 +256,11 @@ mod tests {
         assert_eq!(c.agent_name(), "claude");
         assert_eq!(c.agent_cmd("new").unwrap(), "claude --session-id {session}");
         assert_eq!(c.agent_cmd("resume").unwrap(), "claude --resume {session}");
-        assert_eq!(c.get("editor"), Some(("tui", true)));
+        assert_eq!(c.get("editor"), Some(("web", true)));
         let editor = |v| Config::from_overrides(&ov(&[("editor", v)]));
         assert_eq!(editor("code").editor(), Some("code"));
-        assert_eq!(editor("web").editor(), None);
+        assert!(editor("web").is_web() && c.is_web());
+        assert!(editor("tui").editor().is_none() && !editor("tui").is_web());
     }
 
     #[test]

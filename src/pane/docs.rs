@@ -1,12 +1,11 @@
-//! 左に出す文書。プロジェクト直下の Markdown を読むだけで、書き込まない。
+//! 右に開く文書。プロジェクト直下の Markdown を読むだけで、書き込まない。
 //!
-//! README を上に、ARTIFACT を `##` ごとに畳んで、NOTE を開いて続け、残りのファイルを畳む。
-//! 履歴(TIMELINE)と action の返事は、文書の代わりに開く。
+//! 1つのファイルか、action の返事を1枚で見せる。ARTIFACT は `##` ごとに畳む。
 
 use super::markdown::{self, Piece, Row};
 use crate::frontmatter;
 use crate::term::plain;
-use crate::theme::{self, ACCENT, DIM, SUB, TEXT};
+use crate::theme::{self, ACCENT, SUB, TEXT};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -27,24 +26,18 @@ enum Target {
     Fold(String),
     /// (書かれているファイル, リンク先)
     Link(String, String),
-    Copy,
-    Insert,
-    Close,
 }
 
 /// 文書の側だけでは済まない操作。
 #[derive(Debug, PartialEq)]
 pub enum Effect {
     Copy(String),
-    /// 相談相手の入力欄に入れる
-    Insert(String),
     /// http か https の URL
     Browse(String),
 }
 
-/// 見出しか、ファイルの始まりの位置。リンクで移るのに使う。
+/// 見出しの位置。リンクで移るのに使う。
 struct Spot {
-    file: String,
     title: String,
     row: usize,
     /// 畳まれていれば、その鍵
@@ -78,13 +71,21 @@ impl Sheet {
         }
     }
 
+    /// 1つの行を折り返したものを足す。
+    fn wrapped(&mut self, lines: Vec<Vec<Piece>>) {
+        let row = |(i, pieces)| Row {
+            pieces,
+            wrapped: i > 0,
+        };
+        self.rows.extend(lines.into_iter().enumerate().map(row));
+    }
+
     /// Markdown を足す。`fold` が畳まれていれば(`shown` が false)、見出しの位置だけを覚える。
     fn markdown(&mut self, file: &str, text: &str, width: usize, fold: Option<&str>, shown: bool) {
         let rendered = markdown::render(text, width);
         let (row, link) = (self.rows.len(), self.targets.len());
         self.spots
             .extend(rendered.headings.into_iter().map(|(title, at)| Spot {
-                file: file.to_string(),
                 title,
                 row: if shown { row + at } else { row },
                 fold: fold.map(String::from),
@@ -118,9 +119,7 @@ impl Sheet {
     }
 
     /// 次か前の、押せるところへ移る。画面の外にあれば、読み飛ばさないように少しずつ送る。
-    /// 動けなければ false。
-    fn step(&mut self, forward: bool, height: usize) -> bool {
-        let before = (self.cursor, self.offset);
+    fn step(&mut self, forward: bool, height: usize) {
         let visible = self.offset..self.offset + height;
         let mut places: Vec<(usize, usize)> = (0..self.targets.len())
             .filter_map(|t| Some((self.row_of(t)?, t)))
@@ -140,7 +139,6 @@ impl Sheet {
             Some((row, target)) if visible.contains(row) => self.cursor = Some(*target),
             _ => self.scroll(if forward { 3 } else { -3 }, height),
         }
-        (self.cursor, self.offset) != before
     }
 
     fn target_at(&self, (row, col): (usize, usize)) -> Option<usize> {
@@ -213,14 +211,6 @@ impl Sheet {
     }
 }
 
-/// 文書の代わりに開くもの。
-#[derive(Clone, Debug, PartialEq)]
-pub enum Over {
-    Timeline,
-    /// action の名前と返事
-    Answer(String, String),
-}
-
 pub struct Docs {
     dir: PathBuf,
     /// (名前, 更新時刻)
@@ -228,8 +218,11 @@ pub struct Docs {
     texts: BTreeMap<String, String>,
     /// 開いた見出しの鍵。文書が変わっても開いておく
     opened: BTreeSet<String>,
-    main: Sheet,
-    over: Option<(Over, Sheet)>,
+    /// 開いているファイル
+    page: String,
+    sheet: Sheet,
+    /// 前に見ていた位置
+    offsets: BTreeMap<String, usize>,
     size: (usize, usize),
 }
 
@@ -240,8 +233,9 @@ impl Docs {
             files: vec![],
             texts: BTreeMap::new(),
             opened: BTreeSet::new(),
-            main: Sheet::default(),
-            over: None,
+            page: README.to_string(),
+            sheet: Sheet::default(),
+            offsets: BTreeMap::new(),
             size: (0, 0),
         };
         docs.refresh();
@@ -264,6 +258,32 @@ impl Docs {
         true
     }
 
+    /// 見せるファイル。見出しだけのものは、まだ何もないので出さない。
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let shown = |name: &&str| {
+            let text = self.texts.get(*name);
+            text.is_some_and(|t| *name == README || frontmatter::first_body_line(t).is_some())
+        };
+        self.files.iter().map(|(n, _)| n.as_str()).filter(shown)
+    }
+
+    pub fn page(&self) -> &str {
+        &self.page
+    }
+
+    pub fn show(&mut self, page: &str) {
+        if self.page == page {
+            return;
+        }
+        let left = std::mem::replace(&mut self.page, page.to_string());
+        self.offsets.insert(left, self.sheet.offset);
+        self.sheet = Sheet {
+            offset: self.offsets.get(page).copied().unwrap_or(0),
+            ..Sheet::default()
+        };
+        self.lay_out();
+    }
+
     pub fn resize(&mut self, area: Rect) {
         let size = (area.width as usize, area.height as usize);
         if self.size != size {
@@ -272,79 +292,34 @@ impl Docs {
         }
     }
 
-    fn sheet(&mut self) -> &mut Sheet {
-        match &mut self.over {
-            Some((_, sheet)) => sheet,
-            None => &mut self.main,
-        }
-    }
-
     fn lay_out(&mut self) {
         let (width, height) = self.size;
         if width == 0 {
             return;
         }
-        let main = self.main_sheet(width);
-        replace(&mut self.main, main, height);
-        if let Some((over, _)) = &self.over {
-            let sheet = self.over_sheet(&over.clone(), width);
-            if let Some((_, old)) = &mut self.over {
-                replace(old, sheet, height);
-            }
-        }
+        let sheet = self.file_sheet(&self.page, width);
+        replace(&mut self.sheet, sheet, height);
     }
 
-    fn main_sheet(&self, width: usize) -> Sheet {
+    fn file_sheet(&self, name: &str, width: usize) -> Sheet {
         let mut sheet = Sheet::default();
-        for (name, _) in &self.files {
-            let Some(text) = self.texts.get(name) else {
-                continue;
-            };
-            let empty = frontmatter::first_body_line(text).is_none();
-            if name == TIMELINE || name != README && empty {
-                continue;
+        let text = self.texts.get(name).map_or("", String::as_str);
+        // ファイル名と同じ見出しは、メニューにあるので繰り返さない
+        let label = name.strip_suffix(".md").unwrap_or(name);
+        let body = without_title(frontmatter::split(text).1, label);
+        match name {
+            ARTIFACT => self.artifact(&mut sheet, body, width),
+            TIMELINE => sheet.markdown(name, &newest_first(body), width, None, true),
+            _ => sheet.markdown(name, body, width, None, true),
+        }
+        if name == README {
+            let meta = readme_meta(text);
+            if !meta.is_empty() {
+                sheet.blank(1);
             }
-            if !sheet.rows.is_empty() {
-                // NOTE は、成果物と紛れないように大きく離す
-                sheet.blank(if name == NOTE { 3 } else { 1 });
-            }
-            let label = &name[..name.len() - ".md".len()];
-            let row = sheet.rows.len();
-            sheet.spots.push(Spot {
-                file: name.clone(),
-                title: String::new(),
-                row,
-                fold: None,
-            });
-            let body = frontmatter::split(text).1;
-            // ファイル名と同じ見出しは繰り返さない
-            let body = without_title(body, label);
-            match name.as_str() {
-                README => {
-                    sheet.markdown(name, body, width, None, true);
-                    let meta = readme_meta(text);
-                    if !meta.is_empty() {
-                        sheet.blank(1);
-                    }
-                    for line in meta {
-                        let piece = Piece::new(plain(line), theme::fg(SUB));
-                        let lines = markdown::wrap(&[piece], width);
-                        sheet
-                            .rows
-                            .extend(lines.into_iter().enumerate().map(|(i, pieces)| Row {
-                                pieces,
-                                wrapped: i > 0,
-                            }));
-                    }
-                }
-                ARTIFACT => self.artifact(&mut sheet, body, width),
-                NOTE => {
-                    let title = Piece::new(label, theme::bold(TEXT));
-                    sheet.rows.push(Row::of(title));
-                    sheet.blank(1);
-                    sheet.markdown(name, body, width, None, true);
-                }
-                _ => self.fold(&mut sheet, name, label, name, body, width),
+            for line in meta {
+                let piece = Piece::new(plain(line), theme::fg(SUB));
+                sheet.wrapped(markdown::wrap(&[piece], width));
             }
         }
         sheet
@@ -360,159 +335,76 @@ impl Docs {
                 }
                 continue;
             };
-            if title.trim() != SUMMARY {
-                let key = format!("{ARTIFACT}#{title}");
-                self.fold(sheet, &key, &title, ARTIFACT, text, width);
-                continue;
-            }
+            let key = format!("{ARTIFACT}#{title}");
+            let summary = title.trim() == SUMMARY;
+            let shown = summary || self.opened.contains(&key);
             sheet.spots.push(Spot {
-                file: ARTIFACT.to_string(),
                 title: title.clone(),
                 row: sheet.rows.len(),
-                fold: None,
+                fold: (!summary).then(|| key.clone()),
             });
-            sheet
-                .rows
-                .push(Row::of(Piece::new(plain(&title), theme::bold(TEXT))));
-            sheet.blank(1);
-            sheet.markdown(ARTIFACT, text, width, None, true);
-            sheet.blank(1);
-        }
-    }
-
-    fn fold(
-        &self,
-        sheet: &mut Sheet,
-        key: &str,
-        title: &str,
-        file: &str,
-        text: &str,
-        width: usize,
-    ) {
-        let shown = self.opened.contains(key);
-        sheet.spots.push(Spot {
-            file: file.to_string(),
-            title: title.to_string(),
-            row: sheet.rows.len(),
-            fold: Some(key.to_string()),
-        });
-        let mark = if shown { "▾ " } else { "▸ " };
-        let head = format!("{mark}{}", plain(title));
-        let head = sheet.button(&head, theme::bold(TEXT), Target::Fold(key.to_string()));
-        for (i, pieces) in markdown::wrap(&[head], width).into_iter().enumerate() {
-            sheet.rows.push(Row {
-                pieces,
-                wrapped: i > 0,
-            });
-        }
-        if shown {
-            sheet.blank(1);
-        }
-        sheet.markdown(file, text, width, Some(key), shown);
-        if shown {
-            sheet.blank(1);
-        }
-    }
-
-    fn over_sheet(&self, over: &Over, width: usize) -> Sheet {
-        let mut sheet = Sheet::default();
-        let close = sheet.button("×", theme::fg(SUB), Target::Close);
-        let gap = || Piece::new("  ", theme::fg(DIM));
-        let (title, text) = match over {
-            Over::Timeline => {
-                let text = self.texts.get(TIMELINE).map_or("", String::as_str);
-                let body = without_title(frontmatter::split(text).1, "TIMELINE");
-                ("TIMELINE".to_string(), newest_first(body))
+            let bold = theme::bold(TEXT);
+            let head = match (summary, shown) {
+                (true, _) => Piece::new(plain(&title), bold),
+                (_, true) => sheet.button(
+                    &format!("▾ {}", plain(&title)),
+                    bold,
+                    Target::Fold(key.clone()),
+                ),
+                _ => sheet.button(
+                    &format!("▸ {}", plain(&title)),
+                    bold,
+                    Target::Fold(key.clone()),
+                ),
+            };
+            sheet.wrapped(markdown::wrap(&[head], width));
+            if shown {
+                sheet.blank(1);
             }
-            Over::Answer(name, text) => (crate::action::label(name), text.clone()),
-        };
-        let mut head = vec![close, gap(), Piece::new(title, theme::bold(TEXT))];
-        if matches!(over, Over::Answer(..)) {
-            head.push(gap());
-            head.push(sheet.button("copy", theme::fg(SUB), Target::Copy));
-            head.push(gap());
-            head.push(sheet.button("to discuss", theme::fg(SUB), Target::Insert));
+            let fold = (!summary).then_some(key.as_str());
+            sheet.markdown(ARTIFACT, text, width, fold, shown);
+            if shown {
+                sheet.blank(1);
+            }
         }
-        sheet.rows.push(Row {
-            pieces: head,
-            wrapped: false,
-        });
-        sheet.blank(1);
-        sheet.markdown("", &text, width, None, true);
-        sheet
-    }
-
-    pub fn has_timeline(&self) -> bool {
-        let text = self.texts.get(TIMELINE);
-        text.is_some_and(|t| frontmatter::first_body_line(t).is_some())
-    }
-
-    pub fn over(&self) -> Option<&Over> {
-        self.over.as_ref().map(|(over, _)| over)
-    }
-
-    pub fn open(&mut self, over: Over) {
-        let sheet = self.over_sheet(&over, self.size.0.max(1));
-        self.over = Some((over, sheet));
-    }
-
-    /// 開いていたら閉じる。
-    pub fn close(&mut self) -> bool {
-        self.over.take().is_some()
     }
 
     pub fn scroll(&mut self, rows: isize) {
-        let height = self.size.1;
-        self.sheet().scroll(rows, height);
+        self.sheet.scroll(rows, self.size.1);
     }
 
     /// 1画面分送る。前の画面の最後の行は残す。
-    pub fn page(&mut self, forward: bool) {
+    pub fn turn(&mut self, forward: bool) {
         let rows = self.size.1.saturating_sub(2).max(1) as isize;
         self.scroll(if forward { rows } else { -rows });
     }
 
-    /// 動けなければ false。
-    pub fn step(&mut self, forward: bool) -> bool {
-        let height = self.size.1;
-        self.sheet().step(forward, height)
+    pub fn step(&mut self, forward: bool) {
+        self.sheet.step(forward, self.size.1);
     }
 
     /// 選んでいるところを押す。
     pub fn enter(&mut self) -> Option<Effect> {
-        let target = self.sheet().cursor?;
-        self.press(target)
-    }
-
-    /// 開いている返事の全体。
-    pub fn answer(&self) -> Option<String> {
-        match self.over() {
-            Some(Over::Answer(_, text)) => Some(text.clone()),
-            _ => None,
-        }
+        self.press(self.sheet.cursor?)
     }
 
     fn press(&mut self, target: usize) -> Option<Effect> {
-        match self.sheet().targets.get(target)?.clone() {
+        match self.sheet.targets.get(target)?.clone() {
             Target::Fold(key) => {
                 if !self.opened.remove(&key) {
                     self.opened.insert(key);
                 }
                 self.lay_out();
+                None
             }
             Target::Link(file, href) => {
                 if href.starts_with("https://") || href.starts_with("http://") {
                     return Some(Effect::Browse(href));
                 }
                 self.follow(&file, &href);
-            }
-            Target::Copy => return self.answer().map(Effect::Copy),
-            Target::Insert => return self.answer().map(Effect::Insert),
-            Target::Close => {
-                self.close();
+                None
             }
         }
-        None
     }
 
     /// 文書の中の見出しや、ほかの文書へ移る。畳まれていれば開く。
@@ -521,45 +413,38 @@ impl Docs {
         let href = href.strip_prefix("./").unwrap_or(&href);
         let (file, title) = href.split_once('#').unwrap_or((href, ""));
         let file = if file.is_empty() { from } else { file };
-        if file == TIMELINE && self.has_timeline() {
-            self.open(Over::Timeline);
+        if !self.names().any(|name| name == file) {
             return;
         }
+        self.show(file);
         let find = |spots: &[Spot]| {
-            let hit = |s: &&Spot| s.file == file && bare(&s.title) == bare(title);
-            spots
-                .iter()
-                .find(hit)
-                .map(|spot| (spot.row, spot.fold.clone()))
+            let spot = spots.iter().find(|s| bare(&s.title) == bare(title))?;
+            Some((spot.row, spot.fold.clone()))
         };
-        let Some((_, fold)) = find(&self.main.spots) else {
+        if title.is_empty() {
+            self.sheet.offset = 0;
             return;
-        };
-        self.over = None;
-        // ファイルだけを指すリンクでも、畳まれていれば開く
-        let whole = self.main.targets.contains(&Target::Fold(file.to_string()));
-        let fold = fold.or_else(|| whole.then(|| file.to_string()));
-        if let Some(key) = fold
+        }
+        if let Some((_, Some(key))) = find(&self.sheet.spots)
             && self.opened.insert(key)
         {
             self.lay_out();
         }
-        if let Some((row, _)) = find(&self.main.spots) {
-            self.main.offset = row;
-            self.main.clamp(self.size.1);
+        if let Some((row, _)) = find(&self.sheet.spots) {
+            self.sheet.offset = row;
+            self.sheet.clamp(self.size.1);
         }
     }
 
     /// マウスで押した。`at` は表示の中での (列, 行)。
     pub fn mouse_down(&mut self, at: (u16, u16)) {
-        let sheet = self.sheet();
-        let at = (sheet.offset + at.1 as usize, at.0 as usize);
-        sheet.selected = Some((at, at));
+        let at = (self.sheet.offset + at.1 as usize, at.0 as usize);
+        self.sheet.selected = Some((at, at));
     }
 
     pub fn mouse_drag(&mut self, at: (u16, u16)) {
         let height = self.size.1;
-        let sheet = self.sheet();
+        let sheet = &mut self.sheet;
         // 端まで来たら送りながら選ぶ
         if at.1 == 0 {
             sheet.scroll(-1, height);
@@ -574,21 +459,19 @@ impl Docs {
 
     /// 動かさずに離したら押したことに、動かしていたら選んだ文字のコピーにする。
     pub fn mouse_up(&mut self) -> Option<Effect> {
-        let sheet = self.sheet();
-        let (from, to) = sheet.selected?;
+        let (from, to) = self.sheet.selected?;
         if from != to {
-            let text = sheet.selected_text();
+            let text = self.sheet.selected_text();
             return (!text.is_empty()).then_some(Effect::Copy(text));
         }
-        sheet.selected = None;
-        let target = sheet.target_at(from)?;
-        sheet.cursor = Some(target);
+        self.sheet.selected = None;
+        let target = self.sheet.target_at(from)?;
+        self.sheet.cursor = Some(target);
         self.press(target)
     }
 
     pub fn render(&self, area: Rect, buf: &mut Buffer, focused: bool) {
-        let sheet = self.over.as_ref().map_or(&self.main, |(_, sheet)| sheet);
-        sheet.render(area, buf, focused);
+        self.sheet.render(area, buf, focused);
     }
 }
 
@@ -602,7 +485,7 @@ fn replace(old: &mut Sheet, mut new: Sheet, height: usize) {
 }
 
 /// プロジェクト直下の .md(通常のファイルだけ。シンボリックリンクは除く)。
-/// README, ARTIFACT, NOTE を先に、残りは名前順。
+/// ARTIFACT, NOTE, README, TIMELINE を先に、残りは名前順。
 fn md_files(dir: &Path) -> Vec<(String, u128)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return vec![];
@@ -621,7 +504,7 @@ fn md_files(dir: &Path) -> Vec<(String, u128)> {
         })
         .collect();
     let rank = |n: &str| {
-        let order = [README, ARTIFACT, NOTE];
+        let order = [ARTIFACT, NOTE, README, TIMELINE];
         order.iter().position(|o| *o == n).unwrap_or(order.len())
     };
     files.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then(a.cmp(b)));
@@ -732,131 +615,113 @@ mod tests {
         docs
     }
 
-    fn text(docs: &mut Docs) -> String {
-        let rows = &docs.sheet().rows;
-        rows.iter().map(|r| r.text() + "\n").collect()
+    fn text(docs: &Docs) -> String {
+        docs.sheet.rows.iter().map(|r| r.text() + "\n").collect()
+    }
+
+    fn file(docs: &mut Docs, name: &str) -> String {
+        docs.show(name);
+        text(docs)
     }
 
     fn click(docs: &mut Docs, label: &str) -> Option<Effect> {
-        let rows = &docs.sheet().rows;
+        let rows = &docs.sheet.rows;
         let row = rows.iter().position(|r| r.text().contains(label)).unwrap();
         let before = rows[row].text();
         let before = &before[..before.find(label).unwrap()];
         let col = unicode_width::UnicodeWidthStr::width(before) as u16;
-        let y = row - docs.sheet().offset;
-        docs.mouse_down((col, y as u16));
+        docs.mouse_down((col, (row - docs.sheet.offset) as u16));
         docs.mouse_up()
     }
 
     #[test]
-    fn details_are_folded_and_the_rest_is_in_order() {
+    fn files_with_content_are_listed_in_order() {
         let dir = project("order");
+        std::os::unix::fs::symlink(dir.0.join("secret.txt"), dir.0.join("link.md")).unwrap();
+        let docs = open(&dir, 50);
+        let names: Vec<_> = docs.names().collect();
+        assert_eq!(names, [ARTIFACT, NOTE, README, TIMELINE, "メモ.md"]);
+    }
+
+    #[test]
+    fn details_are_folded() {
+        let dir = project("folded");
         let mut docs = open(&dir, 50);
-        let shown = text(&mut docs);
-        let at = |s: &str| {
-            shown
-                .find(s)
-                .unwrap_or_else(|| panic!("{s} not in {shown}"))
-        };
-        let order = [
-            "指示です",
-            "goal:",
-            "要点",
-            "上げる",
-            "▸ 決定 事項",
-            "NOTE",
-            "▸ メモ",
-        ];
-        assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{shown}");
-        for hidden in [
-            "詳しい話",
-            "人間用",
-            "himitsu",
-            "2日目",
-            "日本語",
-            "# ",
-            "空",
-        ] {
-            assert!(!shown.contains(hidden), "{hidden}");
-        }
+        let shown = file(&mut docs, ARTIFACT);
+        assert!(shown.starts_with("要点\n"), "{shown}");
+        assert!(shown.contains("▸ 決定 事項") && !shown.contains("詳しい話"));
+        let readme = file(&mut docs, README);
+        assert!(readme.contains("指示です") && readme.contains("goal:"));
+        assert!(!readme.contains("人間用"));
+        let timeline = file(&mut docs, TIMELINE);
+        assert!(timeline.find("2日目") < timeline.find("1日目"));
     }
 
     #[test]
     fn links_open_the_details() {
         let dir = project("links");
         let mut docs = open(&dir, 5);
-        docs.scroll(5);
+        file(&mut docs, ARTIFACT);
         assert_eq!(click(&mut docs, "上げる"), None);
-        assert!(text(&mut docs).contains("詳しい話"));
-        let top = docs.main.offset;
-        assert_eq!(docs.main.rows[top].text(), "▾ 決定 事項");
+        assert!(text(&docs).contains("詳しい話"));
+        let top = |docs: &Docs| docs.sheet.rows[docs.sheet.offset].text();
+        assert_eq!(top(&docs), "▾ 決定 事項");
         docs.follow(ARTIFACT, "#小見出し");
-        assert_eq!(docs.main.rows[docs.main.offset].text(), "小見出し");
+        assert!(
+            docs.sheet.rows[docs.sheet.offset..]
+                .iter()
+                .any(|r| r.text() == "小見出し")
+        );
         docs.follow(NOTE, "%E3%83%A1%E3%83%A2.md");
-        assert!(text(&mut docs).contains("日本語"));
-        docs.follow(NOTE, "TIMELINE.md");
-        assert_eq!(docs.over(), Some(&Over::Timeline));
-        // 外のファイルは開かない
+        assert!(text(&docs).contains("日本語"));
+        // 見せていないファイルは開かない
         docs.follow(NOTE, "../secret.txt");
+        docs.follow(NOTE, "secret.txt");
+        assert_eq!(docs.page(), "メモ.md");
     }
 
     #[test]
     fn web_links_are_left_to_the_browser() {
         let dir = project("web");
         let mut docs = open(&dir, 50);
+        file(&mut docs, ARTIFACT);
         let url = "https://example.com".to_string();
         assert_eq!(click(&mut docs, "外"), Some(Effect::Browse(url)));
-        docs.main.targets[0] = Target::Link(NOTE.into(), "file:///etc/passwd".into());
+        docs.sheet.targets[0] = Target::Link(NOTE.into(), "file:///etc/passwd".into());
         assert_eq!(docs.press(0), None);
     }
 
     #[test]
-    fn folds_stay_open_when_files_change() {
+    fn the_view_is_kept_when_files_change() {
         let dir = project("change");
-        let mut docs = open(&dir, 50);
-        click(&mut docs, "決定 事項");
-        assert!(!docs.refresh());
+        let mut docs = open(&dir, 4);
+        file(&mut docs, ARTIFACT);
+        click(&mut docs, "上げる");
+        let offset = docs.sheet.offset;
+        assert!(offset > 0 && !docs.refresh());
         fs::write(dir.0.join("NOTE.md"), "書き足した").unwrap();
         fs::write(dir.0.join("追加.md"), "x").unwrap();
         assert!(docs.refresh());
-        let shown = text(&mut docs);
-        assert!(shown.contains("書き足した") && shown.contains("詳しい話"));
-        click(&mut docs, "決定 事項");
-        assert!(!text(&mut docs).contains("詳しい話"));
-    }
-
-    #[test]
-    fn the_timeline_and_answers_replace_the_documents() {
-        let dir = project("over");
-        let mut docs = open(&dir, 50);
-        assert!(docs.has_timeline());
-        docs.open(Over::Timeline);
-        let shown = text(&mut docs);
-        assert!(shown.find("2日目") < shown.find("1日目"), "{shown}");
-        docs.open(Over::Answer("review".into(), "## 妥当\n\n理由".into()));
-        assert!(text(&mut docs).contains("妥当"));
-        let whole = Effect::Copy("## 妥当\n\n理由".into());
-        assert_eq!(click(&mut docs, "copy"), Some(whole));
-        let whole = Effect::Insert("## 妥当\n\n理由".into());
-        assert_eq!(click(&mut docs, "to discuss"), Some(whole));
-        click(&mut docs, "×");
-        assert!(text(&mut docs).contains("指示です"));
+        assert!(file(&mut docs, NOTE).contains("書き足した"));
+        assert!(file(&mut docs, ARTIFACT).contains("詳しい話"));
+        assert_eq!(docs.sheet.offset, offset);
     }
 
     #[test]
     fn keys_reach_every_button_without_skipping_text() {
         let dir = project("keys");
         let mut docs = open(&dir, 5);
+        file(&mut docs, ARTIFACT);
         let mut seen = BTreeSet::new();
         for _ in 0..40 {
             docs.step(true);
-            seen.extend(docs.main.cursor);
+            seen.extend(docs.sheet.cursor);
         }
-        assert_eq!(seen.len(), docs.main.targets.len());
+        assert_eq!(seen.len(), docs.sheet.targets.len());
         for _ in 0..40 {
             docs.step(false);
         }
-        assert_eq!(docs.main.offset, 0);
+        assert_eq!(docs.sheet.offset, 0);
     }
 
     #[test]
@@ -869,13 +734,5 @@ mod tests {
         docs.mouse_drag((0, 3));
         let copied = Effect::Copy("bbbb cccc\n\nx".into());
         assert_eq!(docs.mouse_up(), Some(copied));
-    }
-
-    #[test]
-    fn symlinks_are_not_read() {
-        let dir = project("symlink");
-        std::os::unix::fs::symlink(dir.0.join("secret.txt"), dir.0.join("link.md")).unwrap();
-        let mut docs = open(&dir, 50);
-        assert!(!text(&mut docs).contains("link"));
     }
 }

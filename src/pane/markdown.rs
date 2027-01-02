@@ -36,13 +36,6 @@ pub struct Row {
 }
 
 impl Row {
-    pub fn of(piece: Piece) -> Row {
-        Row {
-            pieces: vec![piece],
-            wrapped: false,
-        }
-    }
-
     pub fn text(&self) -> String {
         self.pieces.iter().map(|p| p.text.as_str()).collect()
     }
